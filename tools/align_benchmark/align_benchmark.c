@@ -519,8 +519,15 @@ void align_benchmark_parallel() {
   }
   // Global configuration
   align_input_t align_input[parameters.num_threads];
+  char* output_buffer[parameters.num_threads];
+  size_t output_buffer_size[parameters.num_threads];
   for (int tid=0;tid<parameters.num_threads;++tid) {
     align_input_configure_global(align_input+tid);
+    // Per-thread output (dumped in input order after each batch)
+    if (parameters.output_file != NULL) {
+      align_input[tid].output_file =
+          open_memstream(output_buffer+tid,output_buffer_size+tid);
+    }
   }
   // Read-align loop
   sequence_buffer_t* const sequence_buffer = sequence_buffer_new(2*parameters.batch_size,100);
@@ -547,11 +554,13 @@ void align_benchmark_parallel() {
     {
       int tid = omp_get_thread_num();
 
-      #pragma omp for
+      // Static schedule assigns each thread a contiguous chunk of the batch,
+      // in thread order (required to dump the outputs in input order)
+      #pragma omp for schedule(static)
       for (int seq_idx=0;seq_idx<seqs_batch;++seq_idx) {
         // Configure sequence
         sequence_offset_t* const offset = sequence_buffer->offsets + seq_idx;
-        align_input[tid].sequence_id = seqs_processed;
+        align_input[tid].sequence_id = seqs_processed + seq_idx;
         align_input[tid].pattern = sequence_buffer->buffer + offset->pattern_offset;
         align_input[tid].pattern_length = offset->pattern_length;
         align_input[tid].text = sequence_buffer->buffer + offset->text_offset;
@@ -561,6 +570,15 @@ void align_benchmark_parallel() {
       }
     }
 #endif
+    // Dump the per-thread outputs (in thread order)
+    if (parameters.output_file != NULL) {
+      for (int tid=0;tid<parameters.num_threads;++tid) {
+        FILE* const output_stream = align_input[tid].output_file;
+        fflush(output_stream);
+        fwrite(output_buffer[tid],1,ftell(output_stream),parameters.output_file);
+        rewind(output_stream);
+      }
+    }
     timer_stop(&parameters.timer_global); // PROFILE
     // Update progress
     seqs_processed += seqs_batch;
@@ -577,6 +595,10 @@ void align_benchmark_parallel() {
   // Free
   for (int tid=0;tid<parameters.num_threads;++tid) {
     align_benchmark_free(align_input+tid);
+    if (parameters.output_file != NULL) {
+      fclose(align_input[tid].output_file);
+      free(output_buffer[tid]);
+    }
   }
   sequence_buffer_delete(sequence_buffer);
   fclose(parameters.input_file);
