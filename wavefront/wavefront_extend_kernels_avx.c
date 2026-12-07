@@ -377,15 +377,14 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx2(
       // Extend offset
       if (offset >= 0) {
         offsets[curr_k] = wavefront_extend_matches_packed_kernel(wf_aligner,curr_k,offset);
-        if (wavefront_termination_endsfree(wf_aligner,mwavefront,score,curr_k,offsets[curr_k])) {
-          return true; // Quit (we are done)
-        }
       } else {
         offsets[curr_k] = WAVEFRONT_OFFSET_NULL;
       }
       mask &= (0xfffffff0 << tz);
     }
   }
+  // Check ends-free termination in increasing k, as the scalar kernel does:
+  // when several diagonals reach the end at this score, the lowest one wins.
   for (k=k_min; k <= k_max; k++) {
     const wf_offset_t offset = offsets[k];
     if (offset < 0) continue;
@@ -674,9 +673,6 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx512(
       if (offset >= 0) 
       {
         offsets[curr_k] = wavefront_extend_matches_packed_kernel(wf_aligner,curr_k,offset);
-        if (wavefront_termination_endsfree(wf_aligner,mwavefront,score,curr_k,offsets[curr_k])) {
-          return true; // Quit (we are done)
-        }
       } 
       else 
       {
@@ -685,6 +681,8 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx512(
     }
   }
 
+  // Check ends-free termination in increasing k, as the scalar kernel does:
+  // when several diagonals reach the end at this score, the lowest one wins.
   for (k=k_min; k <= k_max; k++) {
     const wf_offset_t offset = offsets[k];
     if (offset < 0) continue;
