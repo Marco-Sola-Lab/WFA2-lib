@@ -69,6 +69,54 @@ FORCE_INLINE wf_offset_t wavefront_extend_matches_packed_kernel(
 }
 
 /*
+ * Ends-free termination (SIMD)
+ *   A diagonal k with offset (h=offset, v=offset-k) ends the alignment when
+ *     (h >= text_length    && v >= pattern_length - pattern_end_free) ||
+ *     (v >= pattern_length && h >= text_length    - text_end_free)
+ *   as in wavefront_termination_endsfree(). The limits are stored minus one,
+ *   so that every test is a signed greater-than (the only one in AVX2).
+ *   NULL offsets need no masking: both tests require h > limit >= -1
+ *   (end-free lengths never exceed the sequence lengths), which a NULL
+ *   offset (negative) never satisfies.
+ */
+FORCE_INLINE void wavefront_termination_endsfree_limits_avx2(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_endsfree_limits_avx2_t* const limits) {
+  const int text_length = wf_aligner->sequences.text_length;
+  const int pattern_length = wf_aligner->sequences.pattern_length;
+  const int text_end_free = wf_aligner->alignment_form.text_end_free;
+  const int pattern_end_free = wf_aligner->alignment_form.pattern_end_free;
+  limits->h_end      = _mm256_set1_epi32(text_length-1);
+  limits->v_end      = _mm256_set1_epi32(pattern_length-1);
+  limits->h_end_free = _mm256_set1_epi32(text_length-text_end_free-1);
+  limits->v_end_free = _mm256_set1_epi32(pattern_length-pattern_end_free-1);
+}
+FORCE_INLINE bool wavefront_termination_endsfree_avx2(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_t* const mwavefront,
+    const int score,
+    const int k,
+    const __m256i offsets_vector,
+    const __m256i ks,
+    const wavefront_endsfree_limits_avx2_t* const limits) {
+  // Check boundaries (h = offset)
+  const __m256i v_vector = _mm256_sub_epi32(offsets_vector,ks);
+  const __m256i text_done = _mm256_and_si256(
+      _mm256_cmpgt_epi32(offsets_vector,limits->h_end),
+      _mm256_cmpgt_epi32(v_vector,limits->v_end_free));
+  const __m256i pattern_done = _mm256_and_si256(
+      _mm256_cmpgt_epi32(v_vector,limits->v_end),
+      _mm256_cmpgt_epi32(offsets_vector,limits->h_end_free));
+  const __m256i done = _mm256_or_si256(text_done,pattern_done);
+  const int done_mask = _mm256_movemask_ps(_mm256_castsi256_ps(done));
+  if (__builtin_expect(done_mask==0,1)) return false;
+  // Lowest diagonal reaching the end wins (as in the scalar kernel)
+  const int done_k = k + __builtin_ctz(done_mask);
+  return wavefront_termination_endsfree(
+      wf_aligner,mwavefront,score,done_k,mwavefront->offsets[done_k]); // Record end (always true)
+}
+
+/*
  * SIMD clz, use a native instruction when available (AVX512 CD or VL
  * extensions), or emulate the clz behavior.
  */
@@ -321,6 +369,8 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx2(
                                               20,21,22,23,16,17,18,19,
                                               12,13,14,15, 8, 9,10,11,
                                               4 , 5, 6, 7, 0, 1, 2 ,3);
+  wavefront_endsfree_limits_avx2_t endsfree_limits;
+  wavefront_termination_endsfree_limits_avx2(wf_aligner,&endsfree_limits);
   
   for (k=k_min;k<k_min+loop_peeling_iters;k++) {
     wf_offset_t offset = offsets[k];
@@ -364,41 +414,76 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx2(
     __m256i equal_chars = _mm256_srli_epi32(clz_vector, 3);
     offsets_vector      = _mm256_add_epi32 (offsets_vector,equal_chars);
     offsets_vector      = _mm256_blendv_epi8(offsets_null, offsets_vector, null_mask);
-    ks                  = _mm256_add_epi32(ks, eights);
     _mm256_storeu_si256((__m256i*)&offsets[k],offsets_vector);
     
-    if(mask == 0) continue; 
-
-    while (mask != 0) 
-    {
-      int tz = __builtin_ctz(mask);
-      int curr_k = k + (tz/4);
-      const wf_offset_t offset = offsets[curr_k];
-      // Extend offset
-      if (offset >= 0) {
-        offsets[curr_k] = wavefront_extend_matches_packed_kernel(wf_aligner,curr_k,offset);
-        if (wavefront_termination_endsfree(wf_aligner,mwavefront,score,curr_k,offsets[curr_k])) {
-          return true; // Quit (we are done)
+    if (mask != 0) {
+      while (mask != 0) 
+      {
+        int tz = __builtin_ctz(mask);
+        int curr_k = k + (tz/4);
+        const wf_offset_t offset = offsets[curr_k];
+        // Extend offset
+        if (offset >= 0) {
+          offsets[curr_k] = wavefront_extend_matches_packed_kernel(wf_aligner,curr_k,offset);
+        } else {
+          offsets[curr_k] = WAVEFRONT_OFFSET_NULL;
         }
-      } else {
-        offsets[curr_k] = WAVEFRONT_OFFSET_NULL;
+        mask &= (0xfffffff0 << tz);
       }
-      mask &= (0xfffffff0 << tz);
+      // Reload the offsets extended above
+      offsets_vector = _mm256_loadu_si256((__m256i*)&offsets[k]);
     }
-  }
-  for (k=k_min; k <= k_max; k++) {
-    const wf_offset_t offset = offsets[k];
-    if (offset < 0) continue;
-    // Check ends-free reaching boundaries
-    if (wavefront_termination_endsfree(wf_aligner,mwavefront,score,k,offset)) {
+
+    // Check ends-free termination on this block. Blocks are visited in
+    // increasing k, so the lowest diagonal reaching the end wins.
+    if (wavefront_termination_endsfree_avx2(
+        wf_aligner,mwavefront,score,k,offsets_vector,ks,&endsfree_limits)) {
       return true; // Quit (we are done)
     }
+    ks = _mm256_add_epi32(ks, eights);
   }
   return false;  
 }
 
 
 #if __AVX512CD__ && __AVX512VL__
+/*
+ * Ends-free termination (SIMD AVX512). See the AVX2 version above.
+ */
+FORCE_INLINE void wavefront_termination_endsfree_limits_avx512(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_endsfree_limits_avx512_t* const limits) {
+  const int text_length = wf_aligner->sequences.text_length;
+  const int pattern_length = wf_aligner->sequences.pattern_length;
+  const int text_end_free = wf_aligner->alignment_form.text_end_free;
+  const int pattern_end_free = wf_aligner->alignment_form.pattern_end_free;
+  limits->h_end      = _mm512_set1_epi32(text_length-1);
+  limits->v_end      = _mm512_set1_epi32(pattern_length-1);
+  limits->h_end_free = _mm512_set1_epi32(text_length-text_end_free-1);
+  limits->v_end_free = _mm512_set1_epi32(pattern_length-pattern_end_free-1);
+}
+FORCE_INLINE bool wavefront_termination_endsfree_avx512(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_t* const mwavefront,
+    const int score,
+    const int k,
+    const __m512i offsets_vector,
+    const __m512i ks,
+    const wavefront_endsfree_limits_avx512_t* const limits) {
+  // Check boundaries (h = offset)
+  const __m512i v_vector = _mm512_sub_epi32(offsets_vector,ks);
+  const __mmask16 text_done = _mm512_mask_cmpgt_epi32_mask(
+      _mm512_cmpgt_epi32_mask(offsets_vector,limits->h_end),v_vector,limits->v_end_free);
+  const __mmask16 pattern_done = _mm512_mask_cmpgt_epi32_mask(
+      _mm512_cmpgt_epi32_mask(v_vector,limits->v_end),offsets_vector,limits->h_end_free);
+  const unsigned int done_mask = (unsigned int)(text_done | pattern_done);
+  if (__builtin_expect(done_mask==0,1)) return false;
+  // Lowest diagonal reaching the end wins (as in the scalar kernel)
+  const int done_k = k + __builtin_ctz(done_mask);
+  return wavefront_termination_endsfree(
+      wf_aligner,mwavefront,score,done_k,mwavefront->offsets[done_k]); // Record end (always true)
+}
+
 /*
  * Wavefront-Extend Inner Kernel (SIMD AVX512)
  */
@@ -620,6 +705,8 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx512(
   int num_of_diagonals = k_max - k_min + 1;
   int loop_peeling_iters = num_of_diagonals % elems_per_register;
   int k;
+  wavefront_endsfree_limits_avx512_t endsfree_limits;
+  wavefront_termination_endsfree_limits_avx512(wf_aligner,&endsfree_limits);
 
   for (k=k_min;k<k_min+loop_peeling_iters;k++) {
     wf_offset_t offset = offsets[k];
@@ -658,40 +745,37 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx512(
     __m512i equal_chars = _mm512_srli_epi32(clz_vector, 3);
     offsets_vector      = _mm512_maskz_add_epi32(null_mask, offsets_vector, equal_chars);
     offsets_vector      = _mm512_mask_blend_epi32(null_mask, offsets_null, offsets_vector);
-    ks                  = _mm512_add_epi32 (ks, sixteens);
 
     _mm512_storeu_si512((__m512*)&offsets[k],offsets_vector);
     
-    if(mask == 0) continue;
+    if (mask != 0) {
+      int st  = __builtin_ctz(mask);
+      int en =__builtin_clz(mask)-16;
 
-    int st  = __builtin_ctz(mask);
-    int en =__builtin_clz(mask)-16;
-
-    for (int i=st; i<16-en; i++){
-      if (((mask >> i) & 1) == 0) continue;
-      const int curr_k = k + i;
-      const wf_offset_t offset = offsets[curr_k];
-      if (offset >= 0) 
-      {
-        offsets[curr_k] = wavefront_extend_matches_packed_kernel(wf_aligner,curr_k,offset);
-        if (wavefront_termination_endsfree(wf_aligner,mwavefront,score,curr_k,offsets[curr_k])) {
-          return true; // Quit (we are done)
+      for (int i=st; i<16-en; i++){
+        if (((mask >> i) & 1) == 0) continue;
+        const int curr_k = k + i;
+        const wf_offset_t offset = offsets[curr_k];
+        if (offset >= 0) 
+        {
+          offsets[curr_k] = wavefront_extend_matches_packed_kernel(wf_aligner,curr_k,offset);
+        } 
+        else 
+        {
+          offsets[curr_k] = WAVEFRONT_OFFSET_NULL;
         }
-      } 
-      else 
-      {
-        offsets[curr_k] = WAVEFRONT_OFFSET_NULL;
       }
+      // Reload the offsets extended above
+      offsets_vector = _mm512_loadu_si512((__m512i*)&offsets[k]);
     }
-  }
 
-  for (k=k_min; k <= k_max; k++) {
-    const wf_offset_t offset = offsets[k];
-    if (offset < 0) continue;
-    // Check ends-free reaching boundaries
-    if (wavefront_termination_endsfree(wf_aligner,mwavefront,score,k,offset)) {
+    // Check ends-free termination on this block. Blocks are visited in
+    // increasing k, so the lowest diagonal reaching the end wins.
+    if (wavefront_termination_endsfree_avx512(
+        wf_aligner,mwavefront,score,k,offsets_vector,ks,&endsfree_limits)) {
       return true; // Quit (we are done)
     }
+    ks = _mm512_add_epi32 (ks, sixteens);
   }
   return false;  
 } 

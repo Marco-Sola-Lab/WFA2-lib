@@ -35,6 +35,32 @@
 #if __AVX2__
 
 #include "wavefront_aligner.h"
+#include <immintrin.h>
+
+/*
+ * Ends-free termination (SIMD)
+ *   Limits are broadcast once per extend call. The check tests one register
+ *   of offsets (diagonals k..k+lanes-1) and, if any of them reached an
+ *   ends-free end, records the lowest such diagonal and returns true.
+ */
+typedef struct {
+  __m256i h_end;      // text_length-1
+  __m256i v_end;      // pattern_length-1
+  __m256i h_end_free; // text_length-text_end_free-1
+  __m256i v_end_free; // pattern_length-pattern_end_free-1
+} wavefront_endsfree_limits_avx2_t;
+
+void wavefront_termination_endsfree_limits_avx2(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_endsfree_limits_avx2_t* const limits);
+bool wavefront_termination_endsfree_avx2(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_t* const mwavefront,
+    const int score,
+    const int k,
+    const __m256i offsets_vector,
+    const __m256i ks,
+    const wavefront_endsfree_limits_avx2_t* const limits);
 
 void wavefront_extend_matches_packed_end2end_avx2(
     wavefront_aligner_t* const wf_aligner,
@@ -56,6 +82,25 @@ bool wavefront_extend_matches_packed_endsfree_avx2(
     const int hi);
 
 #if __AVX512CD__ && __AVX512VL__
+typedef struct {
+  __m512i h_end;      // text_length-1
+  __m512i v_end;      // pattern_length-1
+  __m512i h_end_free; // text_length-text_end_free-1
+  __m512i v_end_free; // pattern_length-pattern_end_free-1
+} wavefront_endsfree_limits_avx512_t;
+
+void wavefront_termination_endsfree_limits_avx512(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_endsfree_limits_avx512_t* const limits);
+bool wavefront_termination_endsfree_avx512(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_t* const mwavefront,
+    const int score,
+    const int k,
+    const __m512i offsets_vector,
+    const __m512i ks,
+    const wavefront_endsfree_limits_avx512_t* const limits);
+
 void wavefront_extend_matches_packed_end2end_avx512(
     wavefront_aligner_t* const wf_aligner,
     wavefront_t* const mwavefront,
