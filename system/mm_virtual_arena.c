@@ -67,13 +67,32 @@ static inline void mm_virtual_os_release(
   munmap(base, bytes);
 }
 
+static inline void* mm_virtual_chunk_try_bump(
+    mm_virtual_chunk_t* const chunk,
+    const uint64_t num_bytes,
+    const uint64_t effective_align) {
+  const uintptr_t current_addr = (uintptr_t)chunk->base + (uintptr_t)chunk->offset;
+  const uintptr_t mask = (uintptr_t)(effective_align - 1);
+  if (UINTPTR_MAX - current_addr < mask) return NULL;
+
+  const uintptr_t aligned_addr = (current_addr + mask) & ~mask;
+  const uint64_t padding = (uint64_t)(aligned_addr - current_addr);
+  const uint64_t remaining = chunk->capacity - chunk->offset;
+  if (padding <= remaining && num_bytes <= (remaining - padding)) {
+    chunk->offset += padding + num_bytes;
+    return (void*)aligned_addr;
+  }
+  return NULL;
+}
+
 /*
  * Chunks
  */
 static mm_virtual_chunk_t* mm_virtual_chunk_new(
     const uint64_t capacity) {
-  // Compute page-aligned capacity
+  // Compute page-aligned capacity safely
   const uint64_t page_sz = mm_virtual_page_size();
+  if (UINTPTR_MAX - (uintptr_t)capacity < (uintptr_t)(page_sz - 1)) return NULL;
   const uint64_t aligned_capacity = (uint64_t)mm_virtual_align_address((uintptr_t)capacity, page_sz);
 
   // Reserve virtual address space
@@ -130,7 +149,7 @@ mm_virtual_arena_t* mm_virtual_arena_new(
   return arena;
 }
 
-void mm_virtual_arena_clear(
+void mm_virtual_arena_clear_slow(
     mm_virtual_arena_t* const arena) {
   if (arena == NULL) return;
   // Reset offsets across all chained chunks
@@ -172,43 +191,48 @@ void mm_virtual_arena_delete(
 }
 
 /*
- * Allocate
+ * Allocate (Slow Path)
  */
-void* mm_virtual_arena_allocate(
+void* mm_virtual_arena_allocate_slow(
     mm_virtual_arena_t* const arena,
     const uint64_t num_bytes,
     const uint64_t align_bytes) {
   if (arena == NULL || num_bytes == 0) return NULL;
+  if (align_bytes != 0 && (align_bytes & (align_bytes - 1)) != 0) return NULL;
   const uint64_t effective_align = (align_bytes == 0) ? sizeof(void*) : align_bytes;
+
+  // Traverse current and pre-existing chained chunks iteratively after clear()
   mm_virtual_chunk_t* chunk = arena->current;
+  void* ptr = mm_virtual_chunk_try_bump(chunk,num_bytes,effective_align);
+  if (ptr != NULL) return ptr;
 
-  // Compute aligned address
-  const uintptr_t current_addr = (uintptr_t)chunk->base + chunk->offset;
-  const uintptr_t aligned_addr = mm_virtual_align_address(current_addr, effective_align);
-  const uint64_t padding = (uint64_t)(aligned_addr - current_addr);
-  const uint64_t total_required = padding + num_bytes;
-
-  // Check available chunk size
-  if (chunk->offset + total_required <= chunk->capacity) {
-    chunk->offset += total_required;
-    return (void*)aligned_addr;
+  while (chunk->next != NULL) {
+    chunk = chunk->next;
+    arena->current = chunk;
+    ptr = mm_virtual_chunk_try_bump(chunk,num_bytes,effective_align);
+    if (ptr != NULL) return ptr;
   }
 
-  // Reuse chained chunk if available
-  if (chunk->next != NULL) {
-    arena->current = chunk->next;
-    return mm_virtual_arena_allocate(arena, num_bytes, align_bytes);
-  }
+  // Reserve a new chained chunk accommodating over-page alignment padding if requested
+  const uint64_t page_sz = mm_virtual_page_size();
+  const uint64_t max_pad = (effective_align > page_sz) ? (effective_align - page_sz) : 0;
+  if (UINT64_MAX - num_bytes < max_pad) return NULL;
+  const uint64_t min_needed = num_bytes + max_pad;
+  const uint64_t new_capacity = (min_needed > arena->chunk_capacity) ? min_needed : arena->chunk_capacity;
 
-  // Allocate new chained chunk
-  const uint64_t new_capacity = (num_bytes > arena->chunk_capacity) ? num_bytes : arena->chunk_capacity;
   mm_virtual_chunk_t* const new_chunk = mm_virtual_chunk_new(new_capacity);
   if (new_chunk == NULL) return NULL;
+
+  ptr = mm_virtual_chunk_try_bump(new_chunk,num_bytes,effective_align);
+  if (ptr == NULL) {
+    mm_virtual_chunk_delete(new_chunk);
+    return NULL;
+  }
 
   chunk->next = new_chunk;
   arena->current = new_chunk;
   ++(arena->chunk_count);
-  return mm_virtual_arena_allocate(arena, num_bytes, align_bytes);
+  return ptr;
 }
 
 /*
@@ -244,11 +268,6 @@ mm_virtual_arena_t* mm_virtual_arena_new(
   return NULL;
 }
 
-void mm_virtual_arena_clear(
-    mm_virtual_arena_t* const arena) {
-  (void)arena;
-}
-
 void mm_virtual_arena_reap(
     mm_virtual_arena_t* const arena) {
   (void)arena;
@@ -257,16 +276,6 @@ void mm_virtual_arena_reap(
 void mm_virtual_arena_delete(
     mm_virtual_arena_t* const arena) {
   (void)arena;
-}
-
-void* mm_virtual_arena_allocate(
-    mm_virtual_arena_t* const arena,
-    const uint64_t num_bytes,
-    const uint64_t align_bytes) {
-  (void)arena;
-  (void)num_bytes;
-  (void)align_bytes;
-  return NULL;
 }
 
 uint64_t mm_virtual_arena_get_used(

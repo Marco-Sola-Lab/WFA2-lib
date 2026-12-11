@@ -45,8 +45,10 @@ typedef enum {
   wf_slab_tight = 2, // Reap all if wavefronts are resized
 } wf_slab_mode_t;
 typedef struct {
-  // Attributes
+  // Attributes & flags packed in first 4 bytes so struct remains 64 bytes
   bool allocate_backtrace;         // WFs require BT-vector
+  bool use_virtual_arena;          // True if virtual arena is active
+  bool dirty;                      // Length change or deallocation since the last clear
   wf_slab_mode_t slab_mode;        // Slab strategy
   // Wavefront Slabs
   int init_wf_length;              // Initial wf-elements allocated
@@ -54,13 +56,11 @@ typedef struct {
   vector_t* wavefronts;            // All wavefronts (wavefront_t*)
   vector_t* wavefronts_free;       // Free wavefronts (wavefront_t*)
   vector_t* wavefronts_busy;       // Handed out since the last clear (wavefront_t*)
-  bool dirty;                      // Length change or deallocation since the last clear
   // Stats
   uint64_t memory_used;            // Memory used (Bytes)
   // MM
   mm_allocator_t* mm_allocator;    // MM-Allocator
-  // Virtual Arena & Fallback
-  bool use_virtual_arena;          // True if virtual arena is active
+  // Virtual Arena
   mm_virtual_arena_t* arena;       // Virtual Memory Arena
 } wavefront_slab_t;
 
@@ -105,5 +105,4 @@ uint64_t wavefront_slab_get_size(
     wavefront_slab_t* const wavefront_slab);
 
 #endif /* WAVEFRONT_SLAB_H_ */
-
 
