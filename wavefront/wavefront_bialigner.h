@@ -36,6 +36,7 @@
 #include "wavefront_heuristic.h"
 #include "wavefront_offset.h"
 #include "wavefront_sequences.h"
+#include "wavefront.h"
 
 // Wavefront ahead definition
 typedef struct _wavefront_aligner_t wavefront_aligner_t;
@@ -54,12 +55,22 @@ typedef struct {
 } wf_bialign_breakpoint_t;
 
 typedef struct {
+  wavefront_t comp[5];
+  wf_offset_t* mem[5];
+  int alloc_min_k[5];
+  int alloc_max_k[5];
+} wf_bialign_env_t;
+
+typedef struct {
   // Wavefronts
   wavefront_aligner_t* wf_forward;  // Breakpoint Forward aligner
   wavefront_aligner_t* wf_reverse;  // Breakpoint Reverse aligner
   wavefront_aligner_t* wf_base;     // Base/Subsidiary aligner
   // Operators
   void (*wf_align_compute)(wavefront_aligner_t* const,const int);
+  // Pre-filter overlap envelopes
+  wf_bialign_env_t env_forward;
+  wf_bialign_env_t env_reverse;
 } wavefront_bialigner_t;
 
 /*

@@ -69,17 +69,41 @@ wavefront_bialigner_t* wavefront_bialigner_new(
   wf_bialigner->wf_base = wavefront_aligner_new(&subsidiary_attr);
   wf_bialigner->wf_base->align_mode = wf_align_biwfa_subsidiary;
   wf_bialigner->wf_base->plot = plot;
+  // Init overlap envelopes
+  memset(&wf_bialigner->env_forward, 0, sizeof(wf_bialign_env_t));
+  memset(&wf_bialigner->env_reverse, 0, sizeof(wf_bialign_env_t));
   // Return
   return wf_bialigner;
 }
+static void wf_bialign_env_free(wf_bialign_env_t* const env) {
+  int i;
+  for (i = 0; i < 5; ++i) {
+    free(env->mem[i]);
+  }
+  memset(env, 0, sizeof(wf_bialign_env_t));
+}
+static uint64_t wf_bialign_env_get_size(const wf_bialign_env_t* const env) {
+  uint64_t total = 0;
+  int i;
+  for (i = 0; i < 5; ++i) {
+    if (env->mem[i] != NULL) {
+      total += (uint64_t)(env->alloc_max_k[i] - env->alloc_min_k[i] + 1) * sizeof(wf_offset_t);
+    }
+  }
+  return total;
+}
 void wavefront_bialigner_reap(
     wavefront_bialigner_t* const wf_bialigner) {
+  wf_bialign_env_free(&wf_bialigner->env_forward);
+  wf_bialign_env_free(&wf_bialigner->env_reverse);
   wavefront_aligner_reap(wf_bialigner->wf_forward);
   wavefront_aligner_reap(wf_bialigner->wf_reverse);
   wavefront_aligner_reap(wf_bialigner->wf_base);
 }
 void wavefront_bialigner_delete(
     wavefront_bialigner_t* const wf_bialigner) {
+  wf_bialign_env_free(&wf_bialigner->env_forward);
+  wf_bialign_env_free(&wf_bialigner->env_reverse);
   wavefront_aligner_delete(wf_bialigner->wf_forward);
   wavefront_aligner_delete(wf_bialigner->wf_reverse);
   wavefront_aligner_delete(wf_bialigner->wf_base);
@@ -156,7 +180,9 @@ uint64_t wavefront_bialigner_get_size(
     wavefront_bialigner_t* const wf_bialigner) {
   return wavefront_aligner_get_size(wf_bialigner->wf_forward) +
       wavefront_aligner_get_size(wf_bialigner->wf_reverse) +
-      wavefront_aligner_get_size(wf_bialigner->wf_base);
+      wavefront_aligner_get_size(wf_bialigner->wf_base) +
+      wf_bialign_env_get_size(&wf_bialigner->env_forward) +
+      wf_bialign_env_get_size(&wf_bialigner->env_reverse);
 }
 void wavefront_bialigner_set_heuristic(
     wavefront_bialigner_t* const wf_bialigner,

@@ -912,13 +912,245 @@ void wavefront_bialign_breakpoint_m2m(
 /*
  * Bidirectional find overlaps
  */
+
+/*
+ * Running-max overlap envelope helpers
+ */
+enum {
+  WF_ENV_M = 0,
+  WF_ENV_D1 = 1,
+  WF_ENV_I1 = 2,
+  WF_ENV_D2 = 3,
+  WF_ENV_I2 = 4,
+};
+
+static inline void wf_bialign_env_reset(wf_bialign_env_t* const env) {
+  int i;
+  for (i = 0; i < 5; ++i) {
+    env->comp[i].null = true;
+    env->comp[i].lo = 1;
+    env->comp[i].hi = -1;
+  }
+}
+
+static inline void wf_bialign_env_ensure(
+    wf_bialign_env_t* const env,
+    const int c,
+    const int lo,
+    const int hi) {
+  if (env->mem[c] == NULL) {
+    const int pad = 256;
+    const int amin = lo - pad;
+    const int amax = hi + pad;
+    const size_t len = (size_t)(amax - amin + 1);
+    env->mem[c] = (wf_offset_t*)malloc(len * sizeof(wf_offset_t));
+    env->alloc_min_k[c] = amin;
+    env->alloc_max_k[c] = amax;
+    env->comp[c].offsets = env->mem[c] - amin;
+  } else if (lo < env->alloc_min_k[c] || hi > env->alloc_max_k[c]) {
+    const int pad = MAX(256, (env->alloc_max_k[c] - env->alloc_min_k[c]) / 2);
+    const int amin = (lo < env->alloc_min_k[c]) ? (lo - pad) : env->alloc_min_k[c];
+    const int amax = (hi > env->alloc_max_k[c]) ? (hi + pad) : env->alloc_max_k[c];
+    const size_t len = (size_t)(amax - amin + 1);
+    wf_offset_t* const new_mem = (wf_offset_t*)malloc(len * sizeof(wf_offset_t));
+    wf_offset_t* const new_off = new_mem - amin;
+    if (env->comp[c].lo <= env->comp[c].hi) {
+      memcpy(new_off + env->comp[c].lo,
+             env->comp[c].offsets + env->comp[c].lo,
+             (size_t)(env->comp[c].hi - env->comp[c].lo + 1) * sizeof(wf_offset_t));
+    }
+    free(env->mem[c]);
+    env->mem[c] = new_mem;
+    env->alloc_min_k[c] = amin;
+    env->alloc_max_k[c] = amax;
+    env->comp[c].offsets = new_off;
+  }
+}
+
+static inline void wf_bialign_env_absorb_wf(
+    wf_bialign_env_t* const env,
+    const int c,
+    const wavefront_t* const wf,
+    const bool clamp_fwd,
+    const int pattern_length,
+    const int text_length) {
+  if (wf == NULL || wf->null || wf->lo > wf->hi) return;
+  const int lo = wf->lo;
+  const int hi = wf->hi;
+  wf_bialign_env_ensure(env, c, lo, hi);
+  const wf_offset_t* const src = wf->offsets;
+  wf_offset_t* const dst = env->comp[c].offsets;
+
+  if (env->comp[c].lo > env->comp[c].hi) {
+    env->comp[c].null = false;
+    env->comp[c].lo = lo;
+    env->comp[c].hi = hi;
+    int k;
+    if (clamp_fwd && c != WF_ENV_M) {
+      for (k = lo; k <= hi; ++k) {
+        wf_offset_t off = src[k];
+        if (WAVEFRONT_V(k, off) > pattern_length || WAVEFRONT_H(k, off) > text_length) {
+          off = WAVEFRONT_OFFSET_NULL;
+        }
+        dst[k] = off;
+      }
+    } else {
+      memcpy(dst + lo, src + lo, (size_t)(hi - lo + 1) * sizeof(wf_offset_t));
+    }
+    return;
+  }
+
+  const int old_lo = env->comp[c].lo;
+  const int old_hi = env->comp[c].hi;
+  if (lo < old_lo) {
+    const int copy_hi = MIN(hi, old_lo - 1);
+    int k;
+    if (clamp_fwd && c != WF_ENV_M) {
+      for (k = lo; k <= copy_hi; ++k) {
+        wf_offset_t off = src[k];
+        if (WAVEFRONT_V(k, off) > pattern_length || WAVEFRONT_H(k, off) > text_length) {
+          off = WAVEFRONT_OFFSET_NULL;
+        }
+        dst[k] = off;
+      }
+    } else {
+      memcpy(dst + lo, src + lo, (size_t)(copy_hi - lo + 1) * sizeof(wf_offset_t));
+    }
+    for (k = hi + 1; k < old_lo; ++k) {
+      dst[k] = WAVEFRONT_OFFSET_NULL;
+    }
+    env->comp[c].lo = lo;
+  }
+  if (hi > old_hi) {
+    const int copy_lo = MAX(lo, old_hi + 1);
+    int k;
+    for (k = old_hi + 1; k < lo; ++k) {
+      dst[k] = WAVEFRONT_OFFSET_NULL;
+    }
+    if (clamp_fwd && c != WF_ENV_M) {
+      for (k = copy_lo; k <= hi; ++k) {
+        wf_offset_t off = src[k];
+        if (WAVEFRONT_V(k, off) > pattern_length || WAVEFRONT_H(k, off) > text_length) {
+          off = WAVEFRONT_OFFSET_NULL;
+        }
+        dst[k] = off;
+      }
+    } else {
+      memcpy(dst + copy_lo, src + copy_lo, (size_t)(hi - copy_lo + 1) * sizeof(wf_offset_t));
+    }
+    env->comp[c].hi = hi;
+  }
+
+  const int ov_lo = MAX(old_lo, lo);
+  const int ov_hi = MIN(old_hi, hi);
+  int k;
+  if (clamp_fwd && c != WF_ENV_M) {
+    for (k = ov_lo; k <= ov_hi; ++k) {
+      const wf_offset_t off = src[k];
+      if (WAVEFRONT_V(k, off) <= pattern_length && WAVEFRONT_H(k, off) <= text_length) {
+        if (off > dst[k]) dst[k] = off;
+      }
+    }
+  } else {
+    for (k = ov_lo; k <= ov_hi; ++k) {
+      const wf_offset_t off = src[k];
+      if (off > dst[k]) dst[k] = off;
+    }
+  }
+}
+
+static inline void wf_bialign_env_absorb_score(
+    wf_bialign_env_t* const env,
+    wavefront_aligner_t* const wf_aligner,
+    const int score,
+    const bool clamp_fwd) {
+  const int max_score_scope = wf_aligner->wf_components.max_score_scope;
+  const int score_mod = score % max_score_scope;
+  const distance_metric_t dm = wf_aligner->penalties.distance_metric;
+  const int plen = wf_aligner->sequences.pattern_length;
+  const int tlen = wf_aligner->sequences.text_length;
+  wf_bialign_env_absorb_wf(env, WF_ENV_M, wf_aligner->wf_components.mwavefronts[score_mod], clamp_fwd, plen, tlen);
+  if (dm >= gap_affine) {
+    wf_bialign_env_absorb_wf(env, WF_ENV_D1, wf_aligner->wf_components.d1wavefronts[score_mod], clamp_fwd, plen, tlen);
+    wf_bialign_env_absorb_wf(env, WF_ENV_I1, wf_aligner->wf_components.i1wavefronts[score_mod], clamp_fwd, plen, tlen);
+  }
+  if (dm == gap_affine_2p) {
+    wf_bialign_env_absorb_wf(env, WF_ENV_D2, wf_aligner->wf_components.d2wavefronts[score_mod], clamp_fwd, plen, tlen);
+    wf_bialign_env_absorb_wf(env, WF_ENV_I2, wf_aligner->wf_components.i2wavefronts[score_mod], clamp_fwd, plen, tlen);
+  }
+}
+
+static void wf_bialign_env_rebuild(
+    wf_bialign_env_t* const env,
+    wavefront_aligner_t* const wf_aligner,
+    const int current_score,
+    const bool clamp_fwd) {
+  wf_bialign_env_reset(env);
+  const int max_score_scope = wf_aligner->wf_components.max_score_scope;
+  const int min_s = (current_score >= max_score_scope) ? (current_score - max_score_scope + 1) : 0;
+  int s;
+  for (s = min_s; s <= current_score; ++s) {
+    wf_bialign_env_absorb_score(env, wf_aligner, s, clamp_fwd);
+  }
+}
+
+static inline bool wavefront_bialign_env_probe(
+    wavefront_aligner_t* const wf_aligner_0,
+    const wf_bialign_env_t* const env_1,
+    const bool breakpoint_forward,
+    wavefront_t* const mwf_0,
+    wavefront_t* const d1wf_0,
+    wavefront_t* const i1wf_0,
+    wavefront_t* const d2wf_0,
+    wavefront_t* const i2wf_0) {
+  const distance_metric_t dm = wf_aligner_0->penalties.distance_metric;
+  wf_bialign_breakpoint_t probe;
+  probe.score = INT_MAX;
+  if (dm == gap_affine_2p) {
+    if (d2wf_0 && !d2wf_0->null && !env_1->comp[WF_ENV_D2].null) {
+      wavefront_bialign_breakpoint_indel2indel(
+          wf_aligner_0, breakpoint_forward, 0, 0,
+          d2wf_0, (wavefront_t*)&env_1->comp[WF_ENV_D2], affine2p_matrix_D2, &probe);
+      if (probe.score < INT_MAX) return true;
+    }
+    if (i2wf_0 && !i2wf_0->null && !env_1->comp[WF_ENV_I2].null) {
+      wavefront_bialign_breakpoint_indel2indel(
+          wf_aligner_0, breakpoint_forward, 0, 0,
+          i2wf_0, (wavefront_t*)&env_1->comp[WF_ENV_I2], affine2p_matrix_I2, &probe);
+      if (probe.score < INT_MAX) return true;
+    }
+  }
+  if (dm >= gap_affine) {
+    if (d1wf_0 && !d1wf_0->null && !env_1->comp[WF_ENV_D1].null) {
+      wavefront_bialign_breakpoint_indel2indel(
+          wf_aligner_0, breakpoint_forward, 0, 0,
+          d1wf_0, (wavefront_t*)&env_1->comp[WF_ENV_D1], affine2p_matrix_D1, &probe);
+      if (probe.score < INT_MAX) return true;
+    }
+    if (i1wf_0 && !i1wf_0->null && !env_1->comp[WF_ENV_I1].null) {
+      wavefront_bialign_breakpoint_indel2indel(
+          wf_aligner_0, breakpoint_forward, 0, 0,
+          i1wf_0, (wavefront_t*)&env_1->comp[WF_ENV_I1], affine2p_matrix_I1, &probe);
+      if (probe.score < INT_MAX) return true;
+    }
+  }
+  if (!mwf_0->null && !env_1->comp[WF_ENV_M].null) {
+    wavefront_bialign_breakpoint_m2m(
+        wf_aligner_0, breakpoint_forward, 0, 0,
+        mwf_0, (wavefront_t*)&env_1->comp[WF_ENV_M], &probe);
+    if (probe.score < INT_MAX) return true;
+  }
+  return false;
+}
+
 void wavefront_bialign_overlap(
     wavefront_aligner_t* const wf_aligner_0,
     wavefront_aligner_t* const wf_aligner_1,
     const int score_0,
     const int score_1,
     const bool breakpoint_forward,
-    wf_bialign_breakpoint_t* const breakpoint) {
+    wf_bialign_breakpoint_t* const breakpoint,
+    wf_bialign_env_t* const env_1) {
   // Parameters
   const int max_score_scope = wf_aligner_0->wf_components.max_score_scope;
   const distance_metric_t distance_metric = wf_aligner_0->penalties.distance_metric;
@@ -938,9 +1170,27 @@ void wavefront_bialign_overlap(
     d2wf_0 = wf_aligner_0->wf_components.d2wavefronts[score_mod_0];
     i2wf_0 = wf_aligner_0->wf_components.i2wavefronts[score_mod_0];
   }
-  // Traverse all scores-1
+  // Exact envelope pre-filter while no breakpoint has been found yet
+  const bool used_env = (breakpoint->score == INT_MAX && env_1 != NULL);
+  if (used_env) {
+    if (!wavefront_bialign_env_probe(
+            wf_aligner_0, env_1, breakpoint_forward,
+            mwf_0, d1wf_0, i1wf_0, d2wf_0, i2wf_0)) {
+      return;
+    }
+  }
+  // Compute starting i using existing best breakpoint upper bound
+  int i_start = 0;
+  if (breakpoint->score < INT_MAX) {
+    const int max_gopen =
+        (distance_metric == gap_affine_2p) ? MAX(gap_opening1, gap_opening2) :
+        (distance_metric >= gap_affine ? gap_opening1 : 0);
+    const int diff = (score_0 + score_1 - max_gopen) - breakpoint->score + 1;
+    if (diff > 0) i_start = diff;
+  }
+  // Traverse remaining scores-1
   int i;
-  for (i=0;i<max_score_scope;++i) {
+  for (i=i_start;i<max_score_scope;++i) {
     // Compute score
     const int score_i = score_1 - i;
     if (score_i < 0) break;
@@ -989,6 +1239,10 @@ void wavefront_bialign_overlap(
           wf_aligner_0,breakpoint_forward,
           score_0,score_i,mwf_0,mwf_1,breakpoint);
     }
+  }
+  if (used_env && breakpoint->score == INT_MAX) {
+    // Rare false positive from expired score in envelope: evict expired scores
+    wf_bialign_env_rebuild(env_1, wf_aligner_1, score_1, !breakpoint_forward);
   }
 }
 /*
@@ -1083,12 +1337,21 @@ int wavefront_bialign_find_breakpoint(
   // Advance until overlap is found
   const int max_score_scope = wf_forward->wf_components.max_score_scope;
   const int gap_opening = wavefront_bialign_overlap_gopen_adjust(wf_forward,distance_metric);
+  wf_bialign_env_t* const env_fwd = (max_score_scope > 2) ? &bialigner->env_forward : NULL;
+  wf_bialign_env_t* const env_rev = (max_score_scope > 2) ? &bialigner->env_reverse : NULL;
+  bool env_ready = false;
+  int no_bp_calls = 0;
   while (true) {
     if (last_wf_forward) {
       // Check overlapping wavefronts
       const int min_score_reverse = (score_reverse > max_score_scope-1) ? score_reverse - (max_score_scope-1) : 0;
       if (score_forward + min_score_reverse - gap_opening >= breakpoint->score) break; // Done!
-      wavefront_bialign_overlap(wf_forward,wf_reverse,score_forward,score_reverse,true,breakpoint);
+      wavefront_bialign_overlap(wf_forward,wf_reverse,score_forward,score_reverse,true,breakpoint,env_ready ? env_rev : NULL);
+      if (!env_ready && env_fwd && breakpoint->score == INT_MAX && ++no_bp_calls >= 4) {
+        wf_bialign_env_rebuild(env_fwd, wf_forward, score_forward, true);
+        wf_bialign_env_rebuild(env_rev, wf_reverse, score_reverse, false);
+        env_ready = true;
+      }
       /*
        * Compute next wavefront (Reverse)
        */
@@ -1098,11 +1361,19 @@ int wavefront_bialign_find_breakpoint(
       // Extend & check end-reached
       reachability_quit = wavefront_extend_end2end(wf_reverse,score_reverse);
       if (reachability_quit) return wf_reverse->align_status.status;
+      if (env_ready && breakpoint->score == INT_MAX) {
+        wf_bialign_env_absorb_score(env_rev, wf_reverse, score_reverse, false);
+      }
     }
     // Check overlapping wavefronts
     const int min_score_forward = (score_forward > max_score_scope-1) ? score_forward - (max_score_scope-1) : 0;
     if (min_score_forward + score_reverse - gap_opening >= breakpoint->score) break; // Done!
-    wavefront_bialign_overlap(wf_reverse,wf_forward,score_reverse,score_forward,false,breakpoint);
+    wavefront_bialign_overlap(wf_reverse,wf_forward,score_reverse,score_forward,false,breakpoint,env_ready ? env_fwd : NULL);
+    if (!env_ready && env_fwd && breakpoint->score == INT_MAX && ++no_bp_calls >= 4) {
+      wf_bialign_env_rebuild(env_fwd, wf_forward, score_forward, true);
+      wf_bialign_env_rebuild(env_rev, wf_reverse, score_reverse, false);
+      env_ready = true;
+    }
     /*
      * Compute next wavefront (Forward)
      */
@@ -1113,6 +1384,9 @@ int wavefront_bialign_find_breakpoint(
     reachability_quit = wavefront_extend_end2end(wf_forward,score_forward);
     if (reachability_quit) return wf_forward->align_status.status;
     if (score_reverse + score_forward >= max_alignment_steps) return WF_STATUS_MAX_STEPS_REACHED;
+    if (env_ready && breakpoint->score == INT_MAX) {
+      wf_bialign_env_absorb_score(env_fwd, wf_forward, score_forward, true);
+    }
     // Enable always
     last_wf_forward = true;
   }
