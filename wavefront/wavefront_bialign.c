@@ -324,10 +324,34 @@ static FORCE_INLINE bool wavefront_bialign_breakpoint_m2m_k(
   breakpoint->component = affine2p_matrix_M;
   return true;
 }
+#if __AVX2__
+/*
+ * SIMD overlap mask (AVX2: 8 diagonals per step)
+ *   Nonzero if offsets_0[k_0+i] + offsets_1[k_1-i] >= text_length for any diagonal i of the step
+ *   (k_1 = K_INVERSE(k_0); the reverse wavefront is read backwards and reversed)
+ */
+#define WF_BIALIGN_SIMD_LANES 8
+typedef __m256i wf_bialign_simd_t;
+static FORCE_INLINE wf_bialign_simd_t wavefront_bialign_simd_set1(
+    const int value) {
+  return _mm256_set1_epi32(value);
+}
+static FORCE_INLINE int wavefront_bialign_simd_overlap_mask(
+    const wf_offset_t* const offsets_0,
+    const wf_offset_t* const offsets_1,
+    const int k_0,
+    const int k_1,
+    const wf_bialign_simd_t tlens_minus_1) {
+  const __m256i rev = _mm256_set_epi32(0,1,2,3,4,5,6,7);
+  const __m256i h_0 = _mm256_loadu_si256((__m256i*)(offsets_0+k_0));
+  const __m256i h_1 = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((__m256i*)(offsets_1+k_1-7)),rev);
+  return _mm256_movemask_epi8(_mm256_cmpgt_epi32(_mm256_add_epi32(h_0,h_1),tlens_minus_1));
+}
+#endif // AVX2
 /*
  * Bidirectional check breakpoints
  *   Traverse the overlapping interval block by block (skipping unreachable blocks). Reachable
- *   blocks are checked one diagonal at a time.
+ *   blocks are checked 8 diagonals per step with AVX2 (if available), or one by one otherwise.
  *   Same result as the original exhaustive scan (first overlapping diagonal, lowest k).
  */
 void wavefront_bialign_breakpoint_indel2indel(
@@ -360,6 +384,9 @@ void wavefront_bialign_breakpoint_indel2indel(
   // Compute the blocks of each wavefront (only once, when first checked)
   if (!dwf_0->block_max_ak_valid) wavefront_compute_blocks(dwf_0);
   if (!dwf_1->block_max_ak_valid) wavefront_compute_blocks(dwf_1);
+#if __AVX2__
+  const wf_bialign_simd_t tlens_minus_1 = wavefront_bialign_simd_set1(text_length-1);
+#endif
   // Traverse the overlapping interval block by block
   int b, k_0;
   for (b=WAVEFRONT_BLOCK(max_lo);b<=WAVEFRONT_BLOCK(min_hi);++b) {
@@ -368,11 +395,31 @@ void wavefront_bialign_breakpoint_indel2indel(
     const int k_hi = MIN(min_hi,b*WAVEFRONT_BLOCK_SIZE+WAVEFRONT_BLOCK_SIZE-1);
     // Skip the block if its diagonals cannot reach the other wavefront
     if (!wavefront_bialign_breakpoint_reachable(dwf_0,dwf_1,k_lo,k_hi,pattern_length,text_length)) continue;
+#if __AVX2__
+    // Check the diagonals of the block (peeling + SIMD steps)
+    const int loop_peeling = (k_hi-k_lo+1) % WF_BIALIGN_SIMD_LANES;
+    for (k_0=k_lo;k_0<k_lo+loop_peeling;++k_0) {
+      if (wavefront_bialign_breakpoint_indel2indel_k(breakpoint_forward,score_0,score_1,dwf_0,dwf_1,
+          component,gap_open,pattern_length,text_length,k_0,breakpoint)) return;
+    }
+    for (;k_0<=k_hi;k_0+=WF_BIALIGN_SIMD_LANES) {
+      const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
+      if (__builtin_expect(wavefront_bialign_simd_overlap_mask(
+          dwf_0->offsets,dwf_1->offsets,k_0,k_1,tlens_minus_1)==0,1)) continue;
+      // Overlap detected: first breakpoint in these diagonals (as the scalar version)
+      int k;
+      for (k=k_0;k<k_0+WF_BIALIGN_SIMD_LANES;++k) {
+        if (wavefront_bialign_breakpoint_indel2indel_k(breakpoint_forward,score_0,score_1,dwf_0,dwf_1,
+            component,gap_open,pattern_length,text_length,k,breakpoint)) return;
+      }
+    }
+#else
     // Check the diagonals of the block
     for (k_0=k_lo;k_0<=k_hi;k_0++) {
       if (wavefront_bialign_breakpoint_indel2indel_k(breakpoint_forward,score_0,score_1,dwf_0,dwf_1,
           component,gap_open,pattern_length,text_length,k_0,breakpoint)) return;
     }
+#endif
   }
 }
 void wavefront_bialign_breakpoint_m2m(
@@ -401,6 +448,9 @@ void wavefront_bialign_breakpoint_m2m(
   // Compute the blocks of each wavefront (only once, when first checked)
   if (!mwf_0->block_max_ak_valid) wavefront_compute_blocks(mwf_0);
   if (!mwf_1->block_max_ak_valid) wavefront_compute_blocks(mwf_1);
+#if __AVX2__
+  const wf_bialign_simd_t tlens_minus_1 = wavefront_bialign_simd_set1(text_length-1);
+#endif
   // Traverse the overlapping interval block by block
   int b, k_0;
   for (b=WAVEFRONT_BLOCK(max_lo);b<=WAVEFRONT_BLOCK(min_hi);++b) {
@@ -409,11 +459,31 @@ void wavefront_bialign_breakpoint_m2m(
     const int k_hi = MIN(min_hi,b*WAVEFRONT_BLOCK_SIZE+WAVEFRONT_BLOCK_SIZE-1);
     // Skip the block if its diagonals cannot reach the other wavefront
     if (!wavefront_bialign_breakpoint_reachable(mwf_0,mwf_1,k_lo,k_hi,pattern_length,text_length)) continue;
+#if __AVX2__
+    // Check the diagonals of the block (peeling + SIMD steps)
+    const int loop_peeling = (k_hi-k_lo+1) % WF_BIALIGN_SIMD_LANES;
+    for (k_0=k_lo;k_0<k_lo+loop_peeling;++k_0) {
+      if (wavefront_bialign_breakpoint_m2m_k(breakpoint_forward,score_0,score_1,mwf_0,mwf_1,
+          pattern_length,text_length,k_0,breakpoint)) return;
+    }
+    for (;k_0<=k_hi;k_0+=WF_BIALIGN_SIMD_LANES) {
+      const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
+      if (__builtin_expect(wavefront_bialign_simd_overlap_mask(
+          mwf_0->offsets,mwf_1->offsets,k_0,k_1,tlens_minus_1)==0,1)) continue;
+      // Overlap detected: first breakpoint in these diagonals (as the scalar version)
+      int k;
+      for (k=k_0;k<k_0+WF_BIALIGN_SIMD_LANES;++k) {
+        if (wavefront_bialign_breakpoint_m2m_k(breakpoint_forward,score_0,score_1,mwf_0,mwf_1,
+            pattern_length,text_length,k,breakpoint)) return;
+      }
+    }
+#else
     // Check the diagonals of the block
     for (k_0=k_lo;k_0<=k_hi;k_0++) {
       if (wavefront_bialign_breakpoint_m2m_k(breakpoint_forward,score_0,score_1,mwf_0,mwf_1,
           pattern_length,text_length,k_0,breakpoint)) return;
     }
+#endif
   }
 }
 /*
