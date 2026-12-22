@@ -46,6 +46,14 @@ typedef struct {
 } wavefront_pos_t;
 
 /*
+ * Wavefront blocks (maximum antidiagonal reached by each group of WAVEFRONT_BLOCK_SIZE diagonals)
+ */
+#define WAVEFRONT_BLOCK_BITS              6 // 64 diagonals per block
+#define WAVEFRONT_BLOCK_SIZE              (1<<WAVEFRONT_BLOCK_BITS)
+#define WAVEFRONT_BLOCK(k)                ((k)>>WAVEFRONT_BLOCK_BITS) // floor(k/SIZE) (arithmetic shift, also for k<0)
+#define WAVEFRONT_BLOCK_NUM(wf_elements)  (((wf_elements)>>WAVEFRONT_BLOCK_BITS)+2)
+
+/*
  * Wavefront
  */
 typedef enum {
@@ -61,6 +69,10 @@ typedef struct {
   // Wavefront elements
   wf_offset_t* offsets;                // Offsets (k-centered)
   wf_offset_t* offsets_mem;            // Offsets base memory (Internal)
+  // Wavefront blocks (Bidirectional breakpoint detection)
+  wf_offset_t* block_max_ak;           // Maximum antidiagonal per block of diagonals (block-centered)
+  wf_offset_t* block_max_ak_mem;       // Blocks base memory (Internal)
+  bool block_max_ak_valid;             // Blocks computed (lazily, once the wavefront is final)
   // Piggyback backtrace
   int bt_occupancy_max;                // Maximum number of pcigar-ops stored on the Backtrace-block
   pcigar_t* bt_pcigar;                 // Backtrace-block pcigar (k-centered)
@@ -135,6 +147,12 @@ void wavefront_set_limits(
     wavefront_t* const wavefront,
     const int lo,
     const int hi);
+
+/*
+ * Blocks
+ */
+void wavefront_compute_blocks(
+    wavefront_t* const wavefront);
 
 /*
  * Utils

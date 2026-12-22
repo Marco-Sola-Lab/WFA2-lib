@@ -226,291 +226,110 @@ int wavefront_bialign_base(
   }
 }
 /*
- * Bidirectional check breakpoints
+ * Check if the diagonals [k_lo,k_hi] of a block can reach the other wavefront (ak_0 + ak_1 >= plen + tlen)
  */
-#if __AVX2__ 
-#if __AVX512CD__ && __AVX512VL__
-void wavefront_bialign_breakpoint_indel2indel_avx512(
-    wavefront_aligner_t* const wf_aligner,
+static FORCE_INLINE bool wavefront_bialign_breakpoint_reachable(
+    wavefront_t* const wf_0,
+    wavefront_t* const wf_1,
+    const int k_lo,
+    const int k_hi,
+    const int pattern_length,
+    const int text_length) {
+  // Mirrored diagonals in wf_1 (span at most two blocks)
+  const int k1_lo = WAVEFRONT_K_INVERSE(k_hi,pattern_length,text_length);
+  const int k1_hi = WAVEFRONT_K_INVERSE(k_lo,pattern_length,text_length);
+  // Maximum antidiagonals reached
+  const wf_offset_t max_ak_0 = wf_0->block_max_ak[WAVEFRONT_BLOCK(k_lo)];
+  const wf_offset_t max_ak_1 = MAX(
+      wf_1->block_max_ak[WAVEFRONT_BLOCK(k1_lo)],
+      wf_1->block_max_ak[WAVEFRONT_BLOCK(k1_hi)]);
+  return (max_ak_0 + max_ak_1 >= pattern_length + text_length);
+}
+/*
+ * Bidirectional check breakpoints (single diagonal)
+ */
+static FORCE_INLINE bool wavefront_bialign_breakpoint_indel2indel_k(
     const bool breakpoint_forward,
     const int score_0,
     const int score_1,
-    wavefront_t* const dwf_0,
-    wavefront_t* const dwf_1,
+    const wavefront_t* const dwf_0,
+    const wavefront_t* const dwf_1,
     const affine2p_matrix_type component,
+    const int gap_open,
+    const int pattern_length,
+    const int text_length,
+    const int k_0,
     wf_bialign_breakpoint_t* const breakpoint) {
-  // AVX512 implementation of the bialign_breakpoint_indel2indel
-  // Parameters
-  wavefront_sequences_t* const sequences = &wf_aligner->sequences;
-  const int text_length = sequences->text_length;
-  const int pattern_length = sequences->pattern_length;
-  const int gap_open =
-      (component==affine2p_matrix_I1 || component==affine2p_matrix_D1) ?
-      wf_aligner->penalties.gap_opening1 : wf_aligner->penalties.gap_opening2;
-  // Check wavefronts overlapping
-  const int lo_0 = dwf_0->lo;
-  const int hi_0 = dwf_0->hi;
-  const int lo_1 = WAVEFRONT_K_INVERSE(dwf_1->hi,pattern_length,text_length);
-  const int hi_1 = WAVEFRONT_K_INVERSE(dwf_1->lo,pattern_length,text_length);
-  if (hi_1 < lo_0 || hi_0 < lo_1) return;
-  // Compute overlapping interval
-  const int min_hi = MIN(hi_0,hi_1);
-  const int max_lo = MAX(lo_0,lo_1);
-
-  if (score_0 + score_1 - gap_open >= breakpoint->score) return;
-
-  const int elems_per_register = 16;
-  int k_0 = max_lo;
-  int num_diagonals = min_hi - max_lo + 1;
-  int loop_peeling_iters = num_diagonals % elems_per_register;
-
-  // Scalar pass to peel off the first few iterations, and make the main loop a
-  // multiple of the register size
-  for (;k_0<max_lo+loop_peeling_iters;k_0++) {
-    int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    const wf_offset_t doffset_0 = dwf_0->offsets[k_0];
-    const wf_offset_t doffset_1 = dwf_1->offsets[k_1];
-    const int dh_0 = WAVEFRONT_H(k_0,doffset_0);
-    const int dh_1 = WAVEFRONT_H(k_1,doffset_1);
-    // Check breakpoint d2d
-    if (dh_0 + dh_1 >= text_length) {
-      if (breakpoint_forward) {
-        // Check out-of-bounds coordinates
-        const int v = WAVEFRONT_V(k_0,dh_0);
-        const int h = WAVEFRONT_H(k_0,dh_0);
-        if (v > pattern_length || h > text_length) continue;
-        // Set breakpoint
-        breakpoint->score_forward = score_0;
-        breakpoint->score_reverse = score_1;
-        breakpoint->k_forward = k_0;
-        breakpoint->k_reverse = k_1;
-        breakpoint->offset_forward = dh_0;
-        breakpoint->offset_reverse = dh_1;
-      } else {
-        // Check out-of-bounds coordinates
-        const int v = WAVEFRONT_V(k_1,dh_1);
-        const int h = WAVEFRONT_H(k_1,dh_1);
-        if (v > pattern_length || h > text_length) continue;
-        // Set breakpoint
-        breakpoint->score_forward = score_1;
-        breakpoint->score_reverse = score_0;
-        breakpoint->k_forward = k_1;
-        breakpoint->k_reverse = k_0;
-        breakpoint->offset_forward = dh_1;
-        breakpoint->offset_reverse = dh_0;
-      }
-      breakpoint->score = score_0 + score_1 - gap_open;
-      breakpoint->component = component;
-      // wavefront_bialign_debug(breakpoint,-1); // DEBUG
-      // No need to keep searching
-      return;
-    }
+  const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
+  const int dh_0 = WAVEFRONT_H(k_0,dwf_0->offsets[k_0]);
+  const int dh_1 = WAVEFRONT_H(k_1,dwf_1->offsets[k_1]);
+  if (dh_0 + dh_1 < text_length) return false;
+  if (breakpoint_forward) {
+    // Check out-of-bounds coordinates
+    const int v = WAVEFRONT_V(k_0,dh_0);
+    const int h = WAVEFRONT_H(k_0,dh_0);
+    if (v > pattern_length || h > text_length) return false;
+    breakpoint->score_forward = score_0;
+    breakpoint->score_reverse = score_1;
+    breakpoint->k_forward = k_0;
+    breakpoint->k_reverse = k_1;
+    breakpoint->offset_forward = dh_0;
+    breakpoint->offset_reverse = dh_1;
+  } else {
+    // Check out-of-bounds coordinates
+    const int v = WAVEFRONT_V(k_1,dh_1);
+    const int h = WAVEFRONT_H(k_1,dh_1);
+    if (v > pattern_length || h > text_length) return false;
+    breakpoint->score_forward = score_1;
+    breakpoint->score_reverse = score_0;
+    breakpoint->k_forward = k_1;
+    breakpoint->k_reverse = k_0;
+    breakpoint->offset_forward = dh_1;
+    breakpoint->offset_reverse = dh_0;
   }
-  // Finish the remaining iterations in a vectorized manner
-  const __m512i tlens = _mm512_set1_epi32(text_length);
-  const __m512i rev   = _mm512_setr_epi32(15,14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-  for (;k_0<=min_hi;k_0+=elems_per_register) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    __m512i doffsets_0 = _mm512_loadu_si512((__m512i*)&dwf_0->offsets[k_0]);
-    __m512i doffsets_1 = _mm512_loadu_si512((__m512i*)&dwf_1->offsets[k_1-elems_per_register+1]);
-    // doffsets_1 are in reverse order, so we need to reverse them
-    doffsets_1 = _mm512_permutexvar_epi32(rev, doffsets_1);
-    __mmask16 bp_found_mask =_mm512_cmpge_epi32_mask(_mm512_add_epi32(doffsets_0, doffsets_1), tlens);
-    if (__builtin_expect(bp_found_mask == 0, 1)) continue;
-    // A breakpoint has been found! Check in which exact diagonal it is
-    // This can be done directly from the mask and vector registers, for now,
-    // it is implemented like the scalar implementation. This only happens
-    // when a BP is found, so it should not be a bottleneck.
-    int initial_k0 = k_0;
-    for (;k_0<initial_k0+elems_per_register;k_0++) {
-      const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-      const wf_offset_t doffset_0 = dwf_0->offsets[k_0];
-      const wf_offset_t doffset_1 = dwf_1->offsets[k_1];
-      const int dh_0 = WAVEFRONT_H(k_0,doffset_0);
-      const int dh_1 = WAVEFRONT_H(k_1,doffset_1);
-      // Check breakpoint d2d
-      if (dh_0 + dh_1 >= text_length) {
-        if (breakpoint_forward) {
-          // Check out-of-bounds coordinates
-          const int v = WAVEFRONT_V(k_0,dh_0);
-          const int h = WAVEFRONT_H(k_0,dh_0);
-          if (v > pattern_length || h > text_length) continue;
-          // Set breakpoint
-          breakpoint->score_forward = score_0;
-          breakpoint->score_reverse = score_1;
-          breakpoint->k_forward = k_0;
-          breakpoint->k_reverse = k_1;
-          breakpoint->offset_forward = dh_0;
-          breakpoint->offset_reverse = dh_1;
-          breakpoint->score = score_0 + score_1 - gap_open;
-          breakpoint->component = component;
-          return;
-        } else {
-          // Check out-of-bounds coordinates
-          const int v = WAVEFRONT_V(k_1,dh_1);
-          const int h = WAVEFRONT_H(k_1,dh_1);
-          if (v > pattern_length || h > text_length) continue;
-          // Set breakpoint
-          breakpoint->score_forward = score_1;
-          breakpoint->score_reverse = score_0;
-          breakpoint->k_forward = k_1;
-          breakpoint->k_reverse = k_0;
-          breakpoint->offset_forward = dh_1;
-          breakpoint->offset_reverse = dh_0;
-          breakpoint->score = score_0 + score_1 - gap_open;
-          breakpoint->component = component;
-          return;
-        }
-      }
-    }
-    k_0 = initial_k0;
-  }
+  breakpoint->score = score_0 + score_1 - gap_open;
+  breakpoint->component = component;
+  return true;
 }
-#else // No AVX512, but AVX2 available
-void wavefront_bialign_breakpoint_indel2indel_avx2(
-    wavefront_aligner_t* const wf_aligner,
+static FORCE_INLINE bool wavefront_bialign_breakpoint_m2m_k(
     const bool breakpoint_forward,
     const int score_0,
     const int score_1,
-    wavefront_t* const dwf_0,
-    wavefront_t* const dwf_1,
-    const affine2p_matrix_type component,
+    const wavefront_t* const mwf_0,
+    const wavefront_t* const mwf_1,
+    const int pattern_length,
+    const int text_length,
+    const int k_0,
     wf_bialign_breakpoint_t* const breakpoint) {
-  // Parameters
-  wavefront_sequences_t* const sequences = &wf_aligner->sequences;
-  const int text_length    = sequences->text_length;
-  const int pattern_length = sequences->pattern_length;
-  const int gap_open =
-      (component==affine2p_matrix_I1 || component==affine2p_matrix_D1) ?
-      wf_aligner->penalties.gap_opening1 : wf_aligner->penalties.gap_opening2;
- 
-  if (score_0 + score_1 - gap_open >= breakpoint->score) return;
-  
-  // Check wavefronts overlapping
-  const int lo_0 = dwf_0->lo;
-  const int hi_0 = dwf_0->hi;
-  const int lo_1 = WAVEFRONT_K_INVERSE(dwf_1->hi,pattern_length,text_length);
-  const int hi_1 = WAVEFRONT_K_INVERSE(dwf_1->lo,pattern_length,text_length);
- 
-  if (hi_1 < lo_0 || hi_0 < lo_1) return;
- 
-  // Compute overlapping interval
-  const int min_hi = MIN(hi_0,hi_1);
-  const int max_lo = MAX(lo_0,lo_1);
-  const int elems_per_register = 8;
-  const int num_diagonals      = min_hi - max_lo + 1;
-  const int loop_peeling_iters = num_diagonals % elems_per_register;
-  int k_0;
-  for (k_0=max_lo;k_0 < max_lo+loop_peeling_iters; k_0++) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    const wf_offset_t doffset_0 = dwf_0->offsets[k_0];
-    const wf_offset_t doffset_1 = dwf_1->offsets[k_1];
-    const int dh_0 = WAVEFRONT_H(k_0,doffset_0);
-    const int dh_1 = WAVEFRONT_H(k_1,doffset_1);
-    // Check breakpoint d2d
-    if (dh_0 + dh_1 >= text_length) {
-      if (breakpoint_forward) {
-        // Check out-of-bounds coordinates
-        const int v = WAVEFRONT_V(k_0,dh_0);
-        const int h = WAVEFRONT_H(k_0,dh_0);
-        if (v > pattern_length || h > text_length) continue;
-        // Set breakpoint
-        breakpoint->score_forward = score_0;
-        breakpoint->score_reverse = score_1;
-        breakpoint->k_forward = k_0;
-        breakpoint->k_reverse = k_1;
-        breakpoint->offset_forward = dh_0;
-        breakpoint->offset_reverse = dh_1;
-        breakpoint->score = score_0 + score_1 - gap_open;
-        breakpoint->component = component;
-        return;
-      } else {
-        // Check out-of-bounds coordinates
-        const int v = WAVEFRONT_V(k_1,dh_1);
-        const int h = WAVEFRONT_H(k_1,dh_1);
-        if (v > pattern_length || h > text_length) continue;
-        // Set breakpoint
-        breakpoint->score_forward = score_1;
-        breakpoint->score_reverse = score_0;
-        breakpoint->k_forward = k_1;
-        breakpoint->k_reverse = k_0;
-        breakpoint->offset_forward = dh_1;
-        breakpoint->offset_reverse = dh_0;
-        breakpoint->score = score_0 + score_1 - gap_open;
-        breakpoint->component = component;
-        return;
-      }      
-    }
+  const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
+  const wf_offset_t moffset_0 = mwf_0->offsets[k_0];
+  const wf_offset_t moffset_1 = mwf_1->offsets[k_1];
+  if (WAVEFRONT_H(k_0,moffset_0) + WAVEFRONT_H(k_1,moffset_1) < text_length) return false;
+  if (breakpoint_forward) {
+    breakpoint->score_forward = score_0;
+    breakpoint->score_reverse = score_1;
+    breakpoint->k_forward = k_0;
+    breakpoint->k_reverse = k_1;
+    breakpoint->offset_forward = moffset_0;
+    breakpoint->offset_reverse = moffset_1;
+  } else {
+    breakpoint->score_forward = score_1;
+    breakpoint->score_reverse = score_0;
+    breakpoint->k_forward = k_1;
+    breakpoint->k_reverse = k_0;
+    breakpoint->offset_forward = moffset_1;
+    breakpoint->offset_reverse = moffset_0;
   }
- // Finish the remaining iterations in a vectorized manner
-  const __m256i tlens  = _mm256_set1_epi32(text_length-1);//enable change >= to >
-  const __m256i rev    = _mm256_set_epi32(0,1,2,3,4,5,6,7);
-  for (;k_0<=min_hi;k_0+=elems_per_register) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    __m256i doffsets_0 = _mm256_lddqu_si256((__m256i*)&dwf_0->offsets[k_0]);
-    __m256i doffsets_1 = _mm256_lddqu_si256((__m256i*)&dwf_1->offsets[k_1-elems_per_register+1]);
-    // doffsets_1 are in reverse order, so we need to reverse them
-           doffsets_1 = _mm256_permutevar8x32_epi32(doffsets_1, rev);
-    __m256i dh_0_1    = _mm256_add_epi32(doffsets_0, doffsets_1);
-    __m256i mask = _mm256_cmpgt_epi32(dh_0_1, tlens);
-    int bp_found_mask = _mm256_movemask_epi8(mask);
-    if (__builtin_expect(bp_found_mask == 0, 1)) continue;
-    // A breakpoint has been found! Check in which exact diagonal it is
-    // This can be done directly from the mask and vector registers, for now,
-    // it is implemented like the scalar implementation. This only happens
-    // when a BP is found, so it should not be a bottleneck.
-    int initial_k0 = k_0;
-    for (;k_0<initial_k0+elems_per_register;k_0++) {
-      const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-      // Fetch offsets
-      const wf_offset_t doffset_0 = dwf_0->offsets[k_0];
-      const wf_offset_t doffset_1 = dwf_1->offsets[k_1];
-      const int dh_0 = WAVEFRONT_H(k_0,doffset_0);
-      const int dh_1 = WAVEFRONT_H(k_1,doffset_1);
-      // Check breakpoint d2d
-      if (dh_0 + dh_1 >= text_length) {
-        if (breakpoint_forward) {
-          // Check out-of-bounds coordinates
-          const int v = WAVEFRONT_V(k_0,dh_0);
-          const int h = WAVEFRONT_H(k_0,dh_0);
-          if (v > pattern_length || h > text_length) continue;
-          // Set breakpoint
-          breakpoint->score_forward = score_0;
-          breakpoint->score_reverse = score_1;
-          breakpoint->k_forward = k_0;
-          breakpoint->k_reverse = k_1;
-          breakpoint->offset_forward = dh_0;
-          breakpoint->offset_reverse = dh_1;
-          breakpoint->score = score_0 + score_1 - gap_open;
-          breakpoint->component = component;
-          return;
-        } else {
-          // Check out-of-bounds coordinates
-          const int v = WAVEFRONT_V(k_1,dh_1);
-          const int h = WAVEFRONT_H(k_1,dh_1);
-          if (v > pattern_length || h > text_length) continue;
-          // Set breakpoint
-          breakpoint->score_forward = score_1;
-          breakpoint->score_reverse = score_0;
-          breakpoint->k_forward = k_1;
-          breakpoint->k_reverse = k_0;
-          breakpoint->offset_forward = dh_1;
-          breakpoint->offset_reverse = dh_0;
-          breakpoint->score = score_0 + score_1 - gap_open;
-          breakpoint->component = component;
-          return;
-        }      
-      }
-    }
-    k_0 = initial_k0;
-  }
+  breakpoint->score = score_0 + score_1;
+  breakpoint->component = affine2p_matrix_M;
+  return true;
 }
-#endif // AVX512
-#endif // AVX2
+/*
+ * Bidirectional check breakpoints
+ *   Traverse the overlapping interval block by block (skipping unreachable blocks). Reachable
+ *   blocks are checked one diagonal at a time.
+ *   Same result as the original exhaustive scan (first overlapping diagonal, lowest k).
+ */
 void wavefront_bialign_breakpoint_indel2indel(
     wavefront_aligner_t* const wf_aligner,
     const bool breakpoint_forward,
@@ -520,29 +339,6 @@ void wavefront_bialign_breakpoint_indel2indel(
     wavefront_t* const dwf_1,
     const affine2p_matrix_type component,
     wf_bialign_breakpoint_t* const breakpoint) {
-#if __AVX2__
-#if __AVX512CD__ && __AVX512VL__
-  wavefront_bialign_breakpoint_indel2indel_avx512(
-      wf_aligner,
-      breakpoint_forward,
-      score_0,
-      score_1,
-      dwf_0,
-      dwf_1,
-      component,
-      breakpoint);
-#else
-  wavefront_bialign_breakpoint_indel2indel_avx2(
-      wf_aligner,
-      breakpoint_forward,
-      score_0,
-      score_1,
-      dwf_0,
-      dwf_1,
-      component,
-      breakpoint);
-#endif // AVX512
-#else // Scalar implementation
   // Parameters
   wavefront_sequences_t* const sequences = &wf_aligner->sequences;
   const int text_length = sequences->text_length;
@@ -550,8 +346,7 @@ void wavefront_bialign_breakpoint_indel2indel(
   const int gap_open =
       (component==affine2p_matrix_I1 || component==affine2p_matrix_D1) ?
       wf_aligner->penalties.gap_opening1 : wf_aligner->penalties.gap_opening2;
-
-
+  if (score_0 + score_1 - gap_open >= breakpoint->score) return; // Cannot improve
   // Check wavefronts overlapping
   const int lo_0 = dwf_0->lo;
   const int hi_0 = dwf_0->hi;
@@ -561,277 +356,25 @@ void wavefront_bialign_breakpoint_indel2indel(
   // Compute overlapping interval
   const int min_hi = MIN(hi_0,hi_1);
   const int max_lo = MAX(lo_0,lo_1);
-
-  if (score_0 + score_1 - gap_open >= breakpoint->score) return;
-
-  int k_0;
-  for (k_0=max_lo;k_0<=min_hi;k_0++) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    const wf_offset_t doffset_0 = dwf_0->offsets[k_0];
-    const wf_offset_t doffset_1 = dwf_1->offsets[k_1];
-    const int dh_0 = WAVEFRONT_H(k_0,doffset_0);
-    const int dh_1 = WAVEFRONT_H(k_1,doffset_1);
-    // Check breakpoint d2d
-    if (dh_0 + dh_1 >= text_length) {
-      if (breakpoint_forward) {
-        // Check out-of-bounds coordinates
-        const int v = WAVEFRONT_V(k_0,dh_0);
-        const int h = WAVEFRONT_H(k_0,dh_0);
-        if (v > pattern_length || h > text_length) continue;
-        // Set breakpoint
-        breakpoint->score_forward = score_0;
-        breakpoint->score_reverse = score_1;
-        breakpoint->k_forward = k_0;
-        breakpoint->k_reverse = k_1;
-        breakpoint->offset_forward = dh_0;
-        breakpoint->offset_reverse = dh_1;
-      } else {
-        // Check out-of-bounds coordinates
-        const int v = WAVEFRONT_V(k_1,dh_1);
-        const int h = WAVEFRONT_H(k_1,dh_1);
-        if (v > pattern_length || h > text_length) continue;
-        // Set breakpoint
-        breakpoint->score_forward = score_1;
-        breakpoint->score_reverse = score_0;
-        breakpoint->k_forward = k_1;
-        breakpoint->k_reverse = k_0;
-        breakpoint->offset_forward = dh_1;
-        breakpoint->offset_reverse = dh_0;
-      }
-      breakpoint->score = score_0 + score_1 - gap_open;
-      breakpoint->component = component;
-      // wavefront_bialign_debug(breakpoint,-1); // DEBUG
-      // No need to keep searching
-      return;
-    }
-  }
-#endif // AVX2
-}
-#if __AVX2__
-#if __AVX512CD__ && __AVX512VL__
-void wavefront_bialign_breakpoint_m2m_avx512(
-    wavefront_aligner_t* const wf_aligner,
-    const bool breakpoint_forward,
-    const int score_0,
-    const int score_1,
-    wavefront_t* const mwf_0,
-    wavefront_t* const mwf_1,
-    wf_bialign_breakpoint_t* const breakpoint) {
-  // AVX512 implementation of the bialign_breakpoint_indel2indel
-  // Parameters
-  wavefront_sequences_t* const sequences = &wf_aligner->sequences;
-  const int text_length = sequences->text_length;
-  const int pattern_length = sequences->pattern_length;
-  // Check wavefronts overlapping
-  const int lo_0 = mwf_0->lo;
-  const int hi_0 = mwf_0->hi;
-  const int lo_1 = WAVEFRONT_K_INVERSE(mwf_1->hi,pattern_length,text_length);
-  const int hi_1 = WAVEFRONT_K_INVERSE(mwf_1->lo,pattern_length,text_length);
-  if (hi_1 < lo_0 || hi_0 < lo_1) return;
-  // Compute overlapping interval
-  const int min_hi = MIN(hi_0,hi_1);
-  const int max_lo = MAX(lo_0,lo_1);
-
-  const int elems_per_register = 16;
-  int k_0 = max_lo;
-  int num_diagonals = min_hi - max_lo + 1;
-  int loop_peeling_iters = num_diagonals % elems_per_register;
-
-  // Scalar pass to peel off the first few iterations, and make the main loop a
-  // multiple of the register size
-  for (;k_0<max_lo+loop_peeling_iters;k_0++) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    const wf_offset_t moffset_0 = mwf_0->offsets[k_0];
-    const wf_offset_t moffset_1 = mwf_1->offsets[k_1];
-    const int mh_0 = WAVEFRONT_H(k_0,moffset_0);
-    const int mh_1 = WAVEFRONT_H(k_1,moffset_1);
-    // Check breakpoint m2m
-    if (mh_0 + mh_1 >= text_length) {
-      if (breakpoint_forward) {
-        breakpoint->score_forward = score_0;
-        breakpoint->score_reverse = score_1;
-        breakpoint->k_forward = k_0;
-        breakpoint->k_reverse = k_1;
-        breakpoint->offset_forward = moffset_0;
-        breakpoint->offset_reverse = moffset_1;
-      } else {
-        breakpoint->score_forward = score_1;
-        breakpoint->score_reverse = score_0;
-        breakpoint->k_forward = k_1;
-        breakpoint->k_reverse = k_0;
-        breakpoint->offset_forward = moffset_1;
-        breakpoint->offset_reverse = moffset_0;
-      }
-      breakpoint->score = score_0 + score_1;
-      breakpoint->component = affine2p_matrix_M;
-      // wavefront_bialign_debug(breakpoint,-1); // DEBUG
-      // No need to keep searching
-      return;
-    }
-  }
-  // Finish the remaining iterations in a vectorized manner
-  const __m512i tlens = _mm512_set1_epi32(text_length);
-  const __m512i rev   = _mm512_setr_epi32(15,14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-  for (;k_0<=min_hi;k_0+=elems_per_register) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    __m512i doffsets_0 = _mm512_loadu_si512((__m512i*)&mwf_0->offsets[k_0]);
-    __m512i doffsets_1 = _mm512_loadu_si512((__m512i*)&mwf_1->offsets[k_1-elems_per_register+1]);
-    // doffsets_1 are in reverse order, so we need to reverse them
-    doffsets_1 = _mm512_permutexvar_epi32(rev, doffsets_1);
-    __m512i dh_0s = doffsets_0;
-    __m512i dh_1s = doffsets_1;
-    __mmask16 bp_found_mask =_mm512_cmpge_epi32_mask(_mm512_add_epi32(dh_0s, dh_1s), tlens);
-
-    if (bp_found_mask) {
-      // A breakpoint has been found! Check in which exact diagonal it is
-      // This can be done directly from the mask and vector registers, for now,
-      // it is implemented like the scalar implementation. This only happens
-      // when a BP is found, so it should not be a bottleneck.
-      int initial_k0 = k_0;
-      for (;k_0<initial_k0+elems_per_register;k_0++) {
-        const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-        // Fetch offsets
-        const wf_offset_t moffset_0 = mwf_0->offsets[k_0];
-        const wf_offset_t moffset_1 = mwf_1->offsets[k_1];
-        const int mh_0 = WAVEFRONT_H(k_0,moffset_0);
-        const int mh_1 = WAVEFRONT_H(k_1,moffset_1);
-        // Check breakpoint m2m
-        if (mh_0 + mh_1 >= text_length) {
-          if (breakpoint_forward) {
-            breakpoint->score_forward = score_0;
-            breakpoint->score_reverse = score_1;
-            breakpoint->k_forward = k_0;
-            breakpoint->k_reverse = k_1;
-            breakpoint->offset_forward = moffset_0;
-            breakpoint->offset_reverse = moffset_1;
-          } else {
-            breakpoint->score_forward = score_1;
-            breakpoint->score_reverse = score_0;
-            breakpoint->k_forward = k_1;
-            breakpoint->k_reverse = k_0;
-            breakpoint->offset_forward = moffset_1;
-            breakpoint->offset_reverse = moffset_0;
-          }
-          breakpoint->score = score_0 + score_1;
-          breakpoint->component = affine2p_matrix_M;
-          // wavefront_bialign_debug(breakpoint,-1); // DEBUG
-          // No need to keep searching
-          return;
-        }
-      }
+  if (max_lo > min_hi) return; // Empty interval (e.g., empty/recycled wavefronts)
+  // Compute the blocks of each wavefront (only once, when first checked)
+  if (!dwf_0->block_max_ak_valid) wavefront_compute_blocks(dwf_0);
+  if (!dwf_1->block_max_ak_valid) wavefront_compute_blocks(dwf_1);
+  // Traverse the overlapping interval block by block
+  int b, k_0;
+  for (b=WAVEFRONT_BLOCK(max_lo);b<=WAVEFRONT_BLOCK(min_hi);++b) {
+    // Diagonals of the block within the overlapping interval
+    const int k_lo = MAX(max_lo,b*WAVEFRONT_BLOCK_SIZE);
+    const int k_hi = MIN(min_hi,b*WAVEFRONT_BLOCK_SIZE+WAVEFRONT_BLOCK_SIZE-1);
+    // Skip the block if its diagonals cannot reach the other wavefront
+    if (!wavefront_bialign_breakpoint_reachable(dwf_0,dwf_1,k_lo,k_hi,pattern_length,text_length)) continue;
+    // Check the diagonals of the block
+    for (k_0=k_lo;k_0<=k_hi;k_0++) {
+      if (wavefront_bialign_breakpoint_indel2indel_k(breakpoint_forward,score_0,score_1,dwf_0,dwf_1,
+          component,gap_open,pattern_length,text_length,k_0,breakpoint)) return;
     }
   }
 }
-#else // No AVX512, but AVX2 available
-void wavefront_bialign_breakpoint_m2m_avx2(
-    wavefront_aligner_t* const wf_aligner,
-    const bool breakpoint_forward,
-    const int score_0,
-    const int score_1,
-    wavefront_t* const mwf_0,
-    wavefront_t* const mwf_1,
-    wf_bialign_breakpoint_t* const breakpoint) {
-  if ( score_0 + score_1 >= breakpoint->score) return;
-  // Parameters
-  wavefront_sequences_t* const sequences = &wf_aligner->sequences;
-  const int text_length    = sequences->text_length;
-  const int pattern_length = sequences->pattern_length;
-  // Check wavefronts overlapping
-  const int lo_0 = mwf_0->lo;
-  const int hi_0 = mwf_0->hi;
-  const int lo_1 = WAVEFRONT_K_INVERSE(mwf_1->hi,pattern_length,text_length);
-  const int hi_1 = WAVEFRONT_K_INVERSE(mwf_1->lo,pattern_length,text_length);
-  if (hi_1 < lo_0 || hi_0 < lo_1) return;
-  // Compute overlapping interval
-  const int min_hi = MIN(hi_0,hi_1);
-  const int max_lo = MAX(lo_0,lo_1);
-  const int elems_per_register = 8;
-  const int num_diagonals      = min_hi - max_lo + 1;
-  const int loop_peeling_iters = num_diagonals % elems_per_register;
-  int k_0;
-  for (k_0=max_lo;k_0 < max_lo+loop_peeling_iters; k_0++) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    const wf_offset_t moffset_0 = mwf_0->offsets[k_0];
-    const wf_offset_t moffset_1 = mwf_1->offsets[k_1];
-    const int mh_0 = WAVEFRONT_H(k_0,moffset_0);
-    const int mh_1 = WAVEFRONT_H(k_1,moffset_1);
-    // Check breakpoint m2m
-    if (mh_0 + mh_1 >= text_length) {
-      if (breakpoint_forward) {
-        breakpoint->score_forward = score_0;
-        breakpoint->score_reverse = score_1;
-        breakpoint->k_forward = k_0;
-        breakpoint->k_reverse = k_1;
-        breakpoint->offset_forward = moffset_0;
-        breakpoint->offset_reverse = moffset_1;
-      } else {
-        breakpoint->score_forward = score_1;
-        breakpoint->score_reverse = score_0;
-        breakpoint->k_forward = k_1;
-        breakpoint->k_reverse = k_0;
-        breakpoint->offset_forward = moffset_1;
-        breakpoint->offset_reverse = moffset_0;
-      }
-      breakpoint->score = score_0 + score_1;
-      breakpoint->component = affine2p_matrix_M;
-      return;
-    }
-  }
-  const __m256i tlens  = _mm256_set1_epi32(text_length-1); //enable change >= to >
-  const __m256i rev    = _mm256_set_epi32(0,1,2,3,4,5,6,7);
-  for (;k_0<=min_hi;k_0+=elems_per_register) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    __m256i moffsets_0 = _mm256_lddqu_si256((__m256i*)&mwf_0->offsets[k_0]);
-    __m256i moffsets_1 = _mm256_lddqu_si256((__m256i*)&mwf_1->offsets[k_1-elems_per_register+1]);
-    // doffsets_1 are in reverse order, so we need to reverse them
-           moffsets_1 = _mm256_permutevar8x32_epi32(moffsets_1, rev);
-    __m256i mh_0_1    = _mm256_add_epi32(moffsets_0, moffsets_1);
-    __m256i mask = _mm256_cmpgt_epi32(mh_0_1, tlens);
-    int bp_found_mask = _mm256_movemask_epi8(mask);
-    if (__builtin_expect(bp_found_mask == 0, 1)) continue;
-    // A breakpoint has been found! Check in which exact diagonal it is
-    // This can be done directly from the mask and vector registers, for now,
-    // it is implemented like the scalar implementation. This only happens
-    // when a BP is found, so it should not be a bottleneck.
-    int initial_k0 = k_0;
-    for (;k_0<initial_k0+elems_per_register;k_0++) {
-      const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-      // Fetch offsets
-      const wf_offset_t moffset_0 = mwf_0->offsets[k_0];
-      const wf_offset_t moffset_1 = mwf_1->offsets[k_1];
-      const int mh_0 = WAVEFRONT_H(k_0,moffset_0);
-      const int mh_1 = WAVEFRONT_H(k_1,moffset_1);
-      // Check breakpoint m2m
-      if (mh_0 + mh_1 >= text_length) {
-        if (breakpoint_forward) {
-          breakpoint->score_forward = score_0;
-          breakpoint->score_reverse = score_1;
-          breakpoint->k_forward = k_0;
-          breakpoint->k_reverse = k_1;
-          breakpoint->offset_forward = moffset_0;
-          breakpoint->offset_reverse = moffset_1;
-        } else {
-          breakpoint->score_forward = score_1;
-          breakpoint->score_reverse = score_0;
-          breakpoint->k_forward = k_1;
-          breakpoint->k_reverse = k_0;
-          breakpoint->offset_forward = moffset_1;
-          breakpoint->offset_reverse = moffset_0;
-        }
-        breakpoint->score = score_0 + score_1;
-        breakpoint->component = affine2p_matrix_M;
-        return;
-      }
-    }
-  }
-}
-#endif // AVX2
-#endif // AVX512
 void wavefront_bialign_breakpoint_m2m(
     wavefront_aligner_t* const wf_aligner,
     const bool breakpoint_forward,
@@ -841,31 +384,10 @@ void wavefront_bialign_breakpoint_m2m(
     wavefront_t* const mwf_1,
     wf_bialign_breakpoint_t* const breakpoint) {
   // Parameters
-  if (score_0 + score_1 >= breakpoint->score) return;
-#if __AVX2__
-#if __AVX512CD__ && __AVX512VL__
-  wavefront_bialign_breakpoint_m2m_avx512(
-      wf_aligner,
-      breakpoint_forward,
-      score_0,
-      score_1,
-      mwf_0,
-      mwf_1,
-      breakpoint);
-#else
-  wavefront_bialign_breakpoint_m2m_avx2(
-      wf_aligner,
-      breakpoint_forward,
-      score_0,
-      score_1,
-      mwf_0,
-      mwf_1,
-      breakpoint);
-#endif // AVX2
-#else // Scalar implementation
   wavefront_sequences_t* const sequences = &wf_aligner->sequences;
   const int text_length = sequences->text_length;
   const int pattern_length = sequences->pattern_length;
+  if (score_0 + score_1 >= breakpoint->score) return; // Cannot improve
   // Check wavefronts overlapping
   const int lo_0 = mwf_0->lo;
   const int hi_0 = mwf_0->hi;
@@ -875,39 +397,24 @@ void wavefront_bialign_breakpoint_m2m(
   // Compute overlapping interval
   const int min_hi = MIN(hi_0,hi_1);
   const int max_lo = MAX(lo_0,lo_1);
-  int k_0;
-  for (k_0=max_lo;k_0<=min_hi;k_0++) {
-    const int k_1 = WAVEFRONT_K_INVERSE(k_0,pattern_length,text_length);
-    // Fetch offsets
-    const wf_offset_t moffset_0 = mwf_0->offsets[k_0];
-    const wf_offset_t moffset_1 = mwf_1->offsets[k_1];
-    const int mh_0 = WAVEFRONT_H(k_0,moffset_0);
-    const int mh_1 = WAVEFRONT_H(k_1,moffset_1);
-    // Check breakpoint m2m
-    if (mh_0 + mh_1 >= text_length) {
-      if (breakpoint_forward) {
-        breakpoint->score_forward = score_0;
-        breakpoint->score_reverse = score_1;
-        breakpoint->k_forward = k_0;
-        breakpoint->k_reverse = k_1;
-        breakpoint->offset_forward = moffset_0;
-        breakpoint->offset_reverse = moffset_1;
-      } else {
-        breakpoint->score_forward = score_1;
-        breakpoint->score_reverse = score_0;
-        breakpoint->k_forward = k_1;
-        breakpoint->k_reverse = k_0;
-        breakpoint->offset_forward = moffset_1;
-        breakpoint->offset_reverse = moffset_0;
-      }
-      breakpoint->score = score_0 + score_1;
-      breakpoint->component = affine2p_matrix_M;
-      // wavefront_bialign_debug(breakpoint,-1); // DEBUG
-      // No need to keep searching
-      return;
+  if (max_lo > min_hi) return; // Empty interval (e.g., empty/recycled wavefronts)
+  // Compute the blocks of each wavefront (only once, when first checked)
+  if (!mwf_0->block_max_ak_valid) wavefront_compute_blocks(mwf_0);
+  if (!mwf_1->block_max_ak_valid) wavefront_compute_blocks(mwf_1);
+  // Traverse the overlapping interval block by block
+  int b, k_0;
+  for (b=WAVEFRONT_BLOCK(max_lo);b<=WAVEFRONT_BLOCK(min_hi);++b) {
+    // Diagonals of the block within the overlapping interval
+    const int k_lo = MAX(max_lo,b*WAVEFRONT_BLOCK_SIZE);
+    const int k_hi = MIN(min_hi,b*WAVEFRONT_BLOCK_SIZE+WAVEFRONT_BLOCK_SIZE-1);
+    // Skip the block if its diagonals cannot reach the other wavefront
+    if (!wavefront_bialign_breakpoint_reachable(mwf_0,mwf_1,k_lo,k_hi,pattern_length,text_length)) continue;
+    // Check the diagonals of the block
+    for (k_0=k_lo;k_0<=k_hi;k_0++) {
+      if (wavefront_bialign_breakpoint_m2m_k(breakpoint_forward,score_0,score_1,mwf_0,mwf_1,
+          pattern_length,text_length,k_0,breakpoint)) return;
     }
   }
-#endif // AVX2
 }
 /*
  * Bidirectional find overlaps

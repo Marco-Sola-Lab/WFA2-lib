@@ -45,6 +45,8 @@ void wavefront_allocate(
   wavefront->wf_elements_allocated = wf_elements_allocated;
   wavefront->offsets_mem = mm_allocator_calloc(
       mm_allocator,wf_elements_allocated,wf_offset_t,false);
+  wavefront->block_max_ak_mem = mm_allocator_calloc(
+      mm_allocator,WAVEFRONT_BLOCK_NUM(wf_elements_allocated),wf_offset_t,false);
   if (allocate_backtrace) {
     wavefront->bt_pcigar_mem = mm_allocator_calloc(
         mm_allocator,wf_elements_allocated,pcigar_t,false);
@@ -64,6 +66,10 @@ void wavefront_resize(
   mm_allocator_free(mm_allocator,wavefront->offsets_mem);
   wavefront->offsets_mem = mm_allocator_calloc(
       mm_allocator,wf_elements_allocated,wf_offset_t,false);
+  // Reallocate blocks (Content is lost)
+  mm_allocator_free(mm_allocator,wavefront->block_max_ak_mem);
+  wavefront->block_max_ak_mem = mm_allocator_calloc(
+      mm_allocator,WAVEFRONT_BLOCK_NUM(wf_elements_allocated),wf_offset_t,false);
   // Reallocate backtrace (Content is lost)
   if (wavefront->bt_pcigar_mem) {
     mm_allocator_free(mm_allocator,wavefront->bt_pcigar_mem);
@@ -78,6 +84,7 @@ void wavefront_free(
     wavefront_t* const wavefront,
     mm_allocator_t* const mm_allocator) {
   mm_allocator_free(mm_allocator,wavefront->offsets_mem);
+  mm_allocator_free(mm_allocator,wavefront->block_max_ak_mem);
   if (wavefront->bt_pcigar_mem) {
     mm_allocator_free(mm_allocator,wavefront->bt_pcigar_mem);
     mm_allocator_free(mm_allocator,wavefront->bt_prev_mem);
@@ -96,6 +103,9 @@ void wavefront_init(
   wavefront->hi = -1;
   // Elements
   wavefront->offsets = wavefront->offsets_mem - min_lo; // Center at k=0
+  // Blocks (computed on demand, as the offsets are not final yet)
+  wavefront->block_max_ak = wavefront->block_max_ak_mem - WAVEFRONT_BLOCK(min_lo); // Center at block 0
+  wavefront->block_max_ak_valid = false;
   if (wavefront->bt_pcigar_mem) {
     wavefront->bt_occupancy_max = 0;
     wavefront->bt_pcigar = wavefront->bt_pcigar_mem - min_lo; // Center at k=0
@@ -117,6 +127,9 @@ void wavefront_init_null(
   wavefront->hi = -1;
   // Elements
   wavefront->offsets = wavefront->offsets_mem - min_lo; // Center at k=0
+  // Blocks (computed on demand, as the offsets are not final yet)
+  wavefront->block_max_ak = wavefront->block_max_ak_mem - WAVEFRONT_BLOCK(min_lo); // Center at block 0
+  wavefront->block_max_ak_valid = false;
   if (wavefront->bt_pcigar_mem) {
     wavefront->bt_occupancy_max = 0;
     wavefront->bt_pcigar = wavefront->bt_pcigar_mem - min_lo; // Center at k=0
@@ -162,11 +175,41 @@ void wavefront_set_limits(
   wavefront->wf_elements_init_max = hi;
 }
 /*
+ * Blocks (maximum antidiagonal per block; valid only once the offsets are final)
+ */
+void wavefront_compute_blocks(
+    wavefront_t* const wavefront) {
+  // Parameters
+  const int lo = wavefront->lo;
+  const int hi = wavefront->hi;
+  const wf_offset_t* const offsets = wavefront->offsets;
+  wf_offset_t* const block_max_ak = wavefront->block_max_ak;
+  // Compute the maximum antidiagonal of each block
+  int b;
+  for (b=WAVEFRONT_BLOCK(lo);b<=WAVEFRONT_BLOCK(hi);++b) {
+    // Diagonals of the block within [lo,hi]
+    const int k_begin = MAX(lo,b*WAVEFRONT_BLOCK_SIZE);
+    const int k_end   = MIN(hi,b*WAVEFRONT_BLOCK_SIZE+WAVEFRONT_BLOCK_SIZE-1);
+    wf_offset_t max_ak = WAVEFRONT_OFFSET_NULL; // An empty block never reaches any antidiagonal
+    int k;
+    PRAGMA_LOOP_VECTORIZE
+    for (k=k_begin;k<=k_end;++k) {
+      // Null offsets are negative (cannot lead to a breakpoint)
+      const wf_offset_t offset = offsets[k];
+      const wf_offset_t antidiagonal = (offset >= 0) ? 2*offset - k : WAVEFRONT_OFFSET_NULL;
+      max_ak = MAX(max_ak,antidiagonal);
+    }
+    block_max_ak[b] = max_ak;
+  }
+  wavefront->block_max_ak_valid = true;
+}
+/*
  * Utils
  */
 uint64_t wavefront_get_size(
     wavefront_t* const wavefront) {
-  uint64_t total_size = wavefront->wf_elements_allocated*sizeof(wf_offset_t);
+  uint64_t total_size = wavefront->wf_elements_allocated*sizeof(wf_offset_t) +
+      WAVEFRONT_BLOCK_NUM(wavefront->wf_elements_allocated)*sizeof(wf_offset_t);
   if (wavefront->bt_pcigar_mem) {
     total_size += wavefront->wf_elements_allocated*(sizeof(pcigar_t)+sizeof(bt_block_idx_t));
   }
