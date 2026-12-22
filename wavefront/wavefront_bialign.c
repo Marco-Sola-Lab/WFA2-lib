@@ -326,10 +326,29 @@ static FORCE_INLINE bool wavefront_bialign_breakpoint_m2m_k(
 }
 #if __AVX2__
 /*
- * SIMD overlap mask (AVX2: 8 diagonals per step)
+ * SIMD overlap mask (AVX512: 16 diagonals per step; AVX2: 8 diagonals per step)
  *   Nonzero if offsets_0[k_0+i] + offsets_1[k_1-i] >= text_length for any diagonal i of the step
  *   (k_1 = K_INVERSE(k_0); the reverse wavefront is read backwards and reversed)
  */
+#if __AVX512CD__ && __AVX512VL__
+#define WF_BIALIGN_SIMD_LANES 16
+typedef __m512i wf_bialign_simd_t;
+static FORCE_INLINE wf_bialign_simd_t wavefront_bialign_simd_set1(
+    const int value) {
+  return _mm512_set1_epi32(value);
+}
+static FORCE_INLINE int wavefront_bialign_simd_overlap_mask(
+    const wf_offset_t* const offsets_0,
+    const wf_offset_t* const offsets_1,
+    const int k_0,
+    const int k_1,
+    const wf_bialign_simd_t tlens_minus_1) {
+  const __m512i rev = _mm512_set_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+  const __m512i h_0 = _mm512_loadu_si512((const void*)(offsets_0+k_0));
+  const __m512i h_1 = _mm512_permutexvar_epi32(rev,_mm512_loadu_si512((const void*)(offsets_1+k_1-15)));
+  return (int)_mm512_cmpgt_epi32_mask(_mm512_add_epi32(h_0,h_1),tlens_minus_1);
+}
+#else // No AVX512, but AVX2 available
 #define WF_BIALIGN_SIMD_LANES 8
 typedef __m256i wf_bialign_simd_t;
 static FORCE_INLINE wf_bialign_simd_t wavefront_bialign_simd_set1(
@@ -347,11 +366,12 @@ static FORCE_INLINE int wavefront_bialign_simd_overlap_mask(
   const __m256i h_1 = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((__m256i*)(offsets_1+k_1-7)),rev);
   return _mm256_movemask_epi8(_mm256_cmpgt_epi32(_mm256_add_epi32(h_0,h_1),tlens_minus_1));
 }
+#endif // AVX512
 #endif // AVX2
 /*
  * Bidirectional check breakpoints
  *   Traverse the overlapping interval block by block (skipping unreachable blocks). Reachable
- *   blocks are checked 8 diagonals per step with AVX2 (if available), or one by one otherwise.
+ *   blocks are checked 16 (AVX512) or 8 (AVX2) diagonals per step, or one by one otherwise.
  *   Same result as the original exhaustive scan (first overlapping diagonal, lowest k).
  */
 void wavefront_bialign_breakpoint_indel2indel(
