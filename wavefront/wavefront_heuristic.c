@@ -171,6 +171,21 @@ void wf_heuristic_equate(
     }
   }
 }
+void wf_heuristic_equate_components(
+    wavefront_aligner_t* const wf_aligner,
+    wavefront_t* const mwavefront,
+    const int score_mod) {
+  // Parameters
+  wavefront_components_t* const wf_components = &wf_aligner->wf_components;
+  const distance_metric_t distance_metric = wf_aligner->penalties.distance_metric;
+  // Cut-off the other wavefronts (same dimensions as M)
+  if (distance_metric <= gap_linear) return;
+  wf_heuristic_equate(wf_components->i1wavefronts[score_mod],mwavefront);
+  wf_heuristic_equate(wf_components->d1wavefronts[score_mod],mwavefront);
+  if (distance_metric == gap_affine) return;
+  wf_heuristic_equate(wf_components->i2wavefronts[score_mod],mwavefront);
+  wf_heuristic_equate(wf_components->d2wavefronts[score_mod],mwavefront);
+}
 /*
  * Heuristic Cut-off Wavefront-Adaptive
  */
@@ -525,7 +540,6 @@ bool wavefront_heuristic_cufoff(
     const int score_mod) {
   // Parameters
   wavefront_components_t* const wf_components = &wf_aligner->wf_components;
-  const distance_metric_t distance_metric = wf_aligner->penalties.distance_metric;
   wavefront_heuristic_t* const wf_heuristic = &wf_aligner->heuristic;
   // Fetch m-wavefront
   wavefront_t* const mwavefront = wf_components->mwavefronts[score_mod];
@@ -566,18 +580,28 @@ bool wavefront_heuristic_cufoff(
   // fprintf(stderr,"[WFA::Heuristic] Heuristic from %d to %d offsets (%2.2f%%)\n",
   //    wf_length_base,wf_length_reduced,100.0f*(float)wf_length_reduced/(float)wf_length_base);
   // Equate other wavefronts
-  if (distance_metric <= gap_linear) return false; // Not Dropped
-  // Cut-off the other wavefronts (same dimensions as M)
-  wavefront_t* const i1wavefront = wf_components->i1wavefronts[score_mod];
-  wavefront_t* const d1wavefront = wf_components->d1wavefronts[score_mod];
-  wf_heuristic_equate(i1wavefront,mwavefront);
-  wf_heuristic_equate(d1wavefront,mwavefront);
-  if (distance_metric == gap_affine) return false; // Not Dropped
-  wavefront_t* const i2wavefront = wf_components->i2wavefronts[score_mod];
-  wavefront_t* const d2wavefront = wf_components->d2wavefronts[score_mod];
-  wf_heuristic_equate(i2wavefront,mwavefront);
-  wf_heuristic_equate(d2wavefront,mwavefront);
+  wf_heuristic_equate_components(wf_aligner,mwavefront,score_mod);
   return false; // Not Dropped
+}
+/*
+ * Exact cut-off (ends-free with match score)
+ */
+void wavefront_heuristic_endsfree_cutoff(
+    wavefront_aligner_t* const wf_aligner,
+    const int score,
+    const int score_mod,
+    const int best_score) {
+  // Parameters
+  wavefront_t* const mwavefront = wf_aligner->wf_components.mwavefronts[score_mod];
+  const int pattern_length = wf_aligner->sequences.pattern_length;
+  const int text_length = wf_aligner->sequences.text_length;
+  const int alignment_k = DPMATRIX_DIAGONAL(text_length,pattern_length);
+  // Every diagonal away from the end-to-end diagonal costs, at least, one match score
+  const int max_distance = (best_score - score - 1) / (-wf_aligner->penalties.match);
+  if (mwavefront->lo < alignment_k-max_distance) mwavefront->lo = alignment_k-max_distance;
+  if (mwavefront->hi > alignment_k+max_distance) mwavefront->hi = alignment_k+max_distance;
+  wf_heuristic_equate(mwavefront,mwavefront); // Set null (if empty)
+  wf_heuristic_equate_components(wf_aligner,mwavefront,score_mod);
 }
 /*
  * Display

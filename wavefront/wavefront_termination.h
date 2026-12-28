@@ -54,4 +54,15 @@ bool wavefront_termination_endsfree(
     const int k,
     const wf_offset_t offset);
 
+/**
+ * WF-score of the best ends-free alignment reached so far. With a match score,
+ * an endpoint reached at a higher score can yield a better alignment. The best
+ * alignment is optimal when its WF-score is not above the current score.
+ *
+ * @param wf_aligner The wavefront aligner.
+ * @return The WF-score including the free trailing gap (INT_MAX if none reached).
+ */
+int wavefront_termination_endsfree_best(
+    wavefront_aligner_t* const wf_aligner);
+
 #endif /* WAVEFRONT_TERMINATION_H_ */
