@@ -116,6 +116,21 @@ bool wavefront_heuristic_cufoff(
     const int score,
     const int score_mod);
 
+/**
+ * Cut-off the diagonals that cannot improve the best ends-free alignment reached
+ * so far. This cut-off is exact (not heuristic) and requires a match score.
+ *
+ * @param wf_aligner The wavefront aligner.
+ * @param score The current WF-score.
+ * @param score_mod The position of the current wavefronts.
+ * @param best_score The WF-score of the best ends-free alignment reached so far.
+ */
+void wavefront_heuristic_endsfree_cutoff(
+    wavefront_aligner_t* const wf_aligner,
+    const int score,
+    const int score_mod,
+    const int best_score);
+
 /*
  * Display
  */

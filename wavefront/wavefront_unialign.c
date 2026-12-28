@@ -170,28 +170,24 @@ void wavefront_unialign_terminate(
     const int score) {
   // Parameters
   wavefront_align_status_t* const align_status = &wf_aligner->align_status;
-  wavefront_sequences_t* const sequences = &wf_aligner->sequences;
-  const int pattern_length = sequences->pattern_length;
-  const int text_length = sequences->text_length;
   cigar_t* const cigar = wf_aligner->cigar;
+  // The alignment can end at a position reached at an earlier score
+  // (i.e., using ends-free with match score, or a Z-drop)
+  const int alignment_end_score = (wf_aligner->alignment_end_pos.score >= 0) ?
+      wf_aligner->alignment_end_pos.score : score;
   // Select alignment scope
   align_status->score = score;
   if (wf_aligner->alignment_scope == compute_score) {
     // Set end-alignment position & score
+    const int k = wf_aligner->alignment_end_pos.k;
+    const int offset = wf_aligner->alignment_end_pos.offset;
+    cigar->end_v = WAVEFRONT_V(k,offset);
+    cigar->end_h = WAVEFRONT_H(k,offset);
+    cigar->score = wavefront_compute_classic_score(
+        wf_aligner,cigar->end_v,cigar->end_h,alignment_end_score);
     if (align_status->status == WF_STATUS_END_REACHED) {
-      cigar->end_v = pattern_length;
-      cigar->end_h = text_length;
-      cigar->score = wavefront_compute_classic_score(wf_aligner,pattern_length,text_length,score);
       align_status->status = WF_STATUS_ALG_COMPLETED;
     } else {
-      const int k = wf_aligner->alignment_end_pos.k;
-      const int offset = wf_aligner->alignment_end_pos.offset;
-      cigar->end_v = WAVEFRONT_V(k,offset);
-      cigar->end_h = WAVEFRONT_H(k,offset);
-      const int alignment_end_score = (wf_aligner->alignment_end_pos.score >= 0) ?
-          wf_aligner->alignment_end_pos.score : score;
-      cigar->score = wavefront_compute_classic_score(
-          wf_aligner,cigar->end_v,cigar->end_h,alignment_end_score);
       align_status->dropped = true;
       align_status->status = WF_STATUS_ALG_PARTIAL;
     }
@@ -200,7 +196,11 @@ void wavefront_unialign_terminate(
     wavefront_components_t* const wf_components = &wf_aligner->wf_components;
     const int alignment_end_k = wf_aligner->alignment_end_pos.k;
     const wf_offset_t alignment_end_offset = wf_aligner->alignment_end_pos.offset;
-    if (alignment_end_offset != WAVEFRONT_OFFSET_NULL) {
+    const bool unpacked = // Already done by wavefront_extend_endsfree()
+        wf_components->bt_piggyback &&
+        align_status->status == WF_STATUS_END_REACHED &&
+        alignment_end_score < score;
+    if (alignment_end_offset != WAVEFRONT_OFFSET_NULL && !unpacked) {
       if (wf_components->bt_piggyback) {
         // Fetch wavefront
         const bool memory_modular = wf_aligner->wf_components.memory_modular;
@@ -213,12 +213,6 @@ void wavefront_unialign_terminate(
             mwavefront->bt_pcigar[alignment_end_k],
             mwavefront->bt_prev[alignment_end_k]);
       } else {
-        // Drop heuristics (Z-drop) can select an endpoint reached at an
-        // earlier score. The traceback must start from that score.
-        const int alignment_end_score =
-            (align_status->status == WF_STATUS_END_UNREACHABLE &&
-             wf_aligner->alignment_end_pos.score >= 0) ?
-                wf_aligner->alignment_end_pos.score : score;
         // Backtrace alignment
         if (wf_aligner->penalties.distance_metric <= gap_linear) {
           wavefront_backtrace_linear(wf_aligner,
@@ -275,7 +269,8 @@ void wavefront_unialign_terminate(
           cigar->score = cigar_score_gap_affine2p(&cigar_view,&wf_aligner->penalties.affine2p_penalties);
         }
       } else {
-        cigar->score = wavefront_compute_classic_score(wf_aligner,cigar->end_v,cigar->end_h,score);
+        cigar->score = wavefront_compute_classic_score(
+            wf_aligner,cigar->end_v,cigar->end_h,alignment_end_score);
       }
       // Set status
       if (unreachable) {

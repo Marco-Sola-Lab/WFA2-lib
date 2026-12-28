@@ -112,6 +112,35 @@ FORCE_NO_INLINE bool wavefront_termination_end2end(
   }
   return false;
 }
+/**
+ * WF-score of an ends-free alignment, including its free trailing gap. With a
+ * match score (Eizenga's formulation), the WF-scores of alignments that end at
+ * different positions are only comparable if every free base adds the match score
+ * (as wavefront_compute_endsfree_init() does for the free leading gap).
+ *
+ * @param wf_aligner The wavefront aligner.
+ * @param score The WF-score at the endpoint.
+ * @param k The diagonal of the endpoint.
+ * @param offset The offset of the endpoint.
+ * @return The WF-score of the alignment including the free trailing gap.
+ */
+static int wavefront_termination_endsfree_score(
+    wavefront_aligner_t* const wf_aligner,
+    const int score,
+    const int k,
+    const wf_offset_t offset) {
+  const wavefront_sequences_t* const sequences = &wf_aligner->sequences;
+  const int pattern_left = sequences->pattern_length - WAVEFRONT_V(k,offset);
+  const int text_left = sequences->text_length - WAVEFRONT_H(k,offset);
+  return score - wf_aligner->penalties.match * (pattern_left + text_left);
+}
+int wavefront_termination_endsfree_best(
+    wavefront_aligner_t* const wf_aligner) {
+  const wavefront_pos_t* const end_pos = &wf_aligner->alignment_end_pos;
+  if (end_pos->score < 0) return INT_MAX; // None reached
+  return wavefront_termination_endsfree_score(
+      wf_aligner,end_pos->score,end_pos->k,end_pos->offset);
+}
 FORCE_NO_INLINE bool wavefront_termination_endsfree(
     wavefront_aligner_t* const wf_aligner,
     wavefront_t* const mwavefront,
@@ -119,44 +148,27 @@ FORCE_NO_INLINE bool wavefront_termination_endsfree(
     const int k,
     const wf_offset_t offset) {
   // Parameters
-  wavefront_sequences_t* const sequences = &wf_aligner->sequences;
-  const int pattern_length = sequences->pattern_length;
-  const int text_length = sequences->text_length;
+  const wavefront_sequences_t* const sequences = &wf_aligner->sequences;
+  const alignment_form_t* const form = &wf_aligner->alignment_form;
+  const int pattern_left = sequences->pattern_length - WAVEFRONT_V(k,offset);
+  const int text_left = sequences->text_length - WAVEFRONT_H(k,offset);
   // Check ends-free reaching boundaries
-  const int h_pos = WAVEFRONT_H(k,offset);
-  const int v_pos = WAVEFRONT_V(k,offset);
-  if (h_pos >= text_length) { // Text is aligned
-    // Is Pattern end-free?
-    const int pattern_left = pattern_length - v_pos;
-    const int pattern_end_free = wf_aligner->alignment_form.pattern_end_free;
-    if (pattern_left <= pattern_end_free) {
-      #ifdef WFA_PARALLEL
-      #pragma omp critical
-      #endif
-      {
-        wf_aligner->alignment_end_pos.score = score;
-        wf_aligner->alignment_end_pos.k = k;
-        wf_aligner->alignment_end_pos.offset = offset;
-      }
-      return true; // Quit (we are done)
+  const bool text_done = (text_left <= 0 && pattern_left <= form->pattern_end_free);
+  const bool pattern_done = (pattern_left <= 0 && text_left <= form->text_end_free);
+  if (!text_done && !pattern_done) return false; // Not done
+  // Keep the best endpoint
+  const int endpoint_score = wavefront_termination_endsfree_score(wf_aligner,score,k,offset);
+  bool done;
+  #ifdef WFA_PARALLEL
+  #pragma omp critical
+  #endif
+  {
+    if (endpoint_score < wavefront_termination_endsfree_best(wf_aligner)) {
+      wf_aligner->alignment_end_pos.score = score;
+      wf_aligner->alignment_end_pos.k = k;
+      wf_aligner->alignment_end_pos.offset = offset;
     }
+    done = (wavefront_termination_endsfree_best(wf_aligner) <= score); // Cannot be improved
   }
-  if (v_pos >= pattern_length) { // Pattern is aligned
-    // Is text end-free?
-    const int text_left = text_length - h_pos;
-    const int text_end_free = wf_aligner->alignment_form.text_end_free;
-    if (text_left <= text_end_free) {
-      #ifdef WFA_PARALLEL
-      #pragma omp critical
-      #endif
-      {
-        wf_aligner->alignment_end_pos.score = score;
-        wf_aligner->alignment_end_pos.k = k;
-        wf_aligner->alignment_end_pos.offset = offset;
-      }
-      return true; // Quit (we are done)
-    }
-  }
-  // Not done
-  return false;
+  return done;
 }

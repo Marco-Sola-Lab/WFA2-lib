@@ -34,6 +34,7 @@
 #include "wavefront_extend.h"
 #include "wavefront_extend_kernels.h"
 #include "wavefront_extend_kernels_avx.h"
+#include "wavefront_backtrace.h"
 #include "wavefront_compute.h"
 #include "wavefront_termination.h"
 
@@ -256,6 +257,14 @@ bool wavefront_extend_endsfree_dispatcher_threads(
   // Return end-reached
   return end_reached;
 }
+static int wavefront_extend_endsfree_finish(
+    wavefront_aligner_t* const wf_aligner,
+    const int score,
+    const bool end_reached) {
+  wf_aligner->align_status.status = (end_reached) ? WF_STATUS_END_REACHED : WF_STATUS_END_UNREACHABLE;
+  wf_aligner->align_status.score = score;
+  return 1; // Done
+}
 int wavefront_extend_endsfree(
     wavefront_aligner_t* const wf_aligner,
     const int score) {
@@ -263,31 +272,44 @@ int wavefront_extend_endsfree(
   const bool memory_modular = wf_aligner->wf_components.memory_modular;
   const int max_score_scope = wf_aligner->wf_components.max_score_scope;
   const int score_mod = (memory_modular) ? score % max_score_scope : score;
+  // Check if the best end reached so far cannot be improved
+  if (wavefront_termination_endsfree_best(wf_aligner) <= score) {
+    return wavefront_extend_endsfree_finish(wf_aligner,score,true);
+  }
   // Fetch m-wavefront
   wavefront_t* const mwavefront = wf_aligner->wf_components.mwavefronts[score_mod];
   if (mwavefront == NULL) {
     // Check alignment feasibility (heuristic variants that can lead to no solution)
     if (wf_aligner->align_status.num_null_steps > wf_aligner->wf_components.max_score_scope) {
-      wf_aligner->align_status.status = WF_STATUS_END_UNREACHABLE;
-      wf_aligner->align_status.score = score;
-      return 1; // Done
+      return wavefront_extend_endsfree_finish(wf_aligner,score,wf_aligner->alignment_end_pos.score >= 0);
     }
     return 0; // Not done
   }
   // Extend (dispatcher)
   const bool end_reached = wavefront_extend_endsfree_dispatcher_threads(wf_aligner,mwavefront,score);
   if (end_reached) {
-    wf_aligner->align_status.status = WF_STATUS_END_REACHED;
-    wf_aligner->align_status.score = score;
-    return 1; // Done
+    return wavefront_extend_endsfree_finish(wf_aligner,score,true);
+  }
+  // Unpack the alignment of a new best end (its wavefront may be overwritten)
+  const wavefront_pos_t end_pos = wf_aligner->alignment_end_pos;
+  if (end_pos.score == score && wf_aligner->wf_components.bt_piggyback) {
+    wavefront_backtrace_pcigar(
+        wf_aligner,end_pos.k,end_pos.offset,
+        mwavefront->bt_pcigar[end_pos.k],mwavefront->bt_prev[end_pos.k]);
   }
   // Cut-off wavefront heuristically
   if (wf_aligner->heuristic.strategy != wf_heuristic_none) {
     if (wavefront_heuristic_cufoff(wf_aligner,score,score_mod)) {
-      wf_aligner->align_status.status = WF_STATUS_END_UNREACHABLE;
-      wf_aligner->align_status.score = score;
-      return 1; // Done
+      // Prefer an end already reached to a dropped alignment
+      const bool end_found = (end_pos.score >= 0);
+      if (end_found) wf_aligner->alignment_end_pos = end_pos;
+      return wavefront_extend_endsfree_finish(wf_aligner,score,end_found);
     }
+  }
+  // Cut-off diagonals that cannot improve the best end reached so far
+  if (end_pos.score >= 0) {
+    const int best_score = wavefront_termination_endsfree_best(wf_aligner);
+    wavefront_heuristic_endsfree_cutoff(wf_aligner,score,score_mod,best_score);
   }
   return 0; // Not done
 }

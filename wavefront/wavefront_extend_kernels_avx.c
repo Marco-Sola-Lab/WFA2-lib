@@ -108,12 +108,15 @@ FORCE_INLINE bool wavefront_termination_endsfree_avx2(
       _mm256_cmpgt_epi32(v_vector,limits->v_end),
       _mm256_cmpgt_epi32(offsets_vector,limits->h_end_free));
   const __m256i done = _mm256_or_si256(text_done,pattern_done);
-  const int done_mask = _mm256_movemask_ps(_mm256_castsi256_ps(done));
+  int done_mask = _mm256_movemask_ps(_mm256_castsi256_ps(done));
   if (__builtin_expect(done_mask==0,1)) return false;
-  // Lowest diagonal reaching the end wins (as in the scalar kernel)
-  const int done_k = k + __builtin_ctz(done_mask);
-  return wavefront_termination_endsfree(
-      wf_aligner,mwavefront,score,done_k,mwavefront->offsets[done_k]); // Record end (always true)
+  // Check diagonals reaching the end in increasing k (as in the scalar kernel)
+  for (;done_mask!=0;done_mask&=done_mask-1) {
+    const int done_k = k + __builtin_ctz(done_mask);
+    if (wavefront_termination_endsfree(
+        wf_aligner,mwavefront,score,done_k,mwavefront->offsets[done_k])) return true;
+  }
+  return false;
 }
 
 /*
@@ -435,7 +438,7 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx2(
     }
 
     // Check ends-free termination on this block. Blocks are visited in
-    // increasing k, so the lowest diagonal reaching the end wins.
+    // increasing k, so the lowest diagonal wins on ties.
     if (wavefront_termination_endsfree_avx2(
         wf_aligner,mwavefront,score,k,offsets_vector,ks,&endsfree_limits)) {
       return true; // Quit (we are done)
@@ -476,12 +479,15 @@ FORCE_INLINE bool wavefront_termination_endsfree_avx512(
       _mm512_cmpgt_epi32_mask(offsets_vector,limits->h_end),v_vector,limits->v_end_free);
   const __mmask16 pattern_done = _mm512_mask_cmpgt_epi32_mask(
       _mm512_cmpgt_epi32_mask(v_vector,limits->v_end),offsets_vector,limits->h_end_free);
-  const unsigned int done_mask = (unsigned int)(text_done | pattern_done);
+  unsigned int done_mask = (unsigned int)(text_done | pattern_done);
   if (__builtin_expect(done_mask==0,1)) return false;
-  // Lowest diagonal reaching the end wins (as in the scalar kernel)
-  const int done_k = k + __builtin_ctz(done_mask);
-  return wavefront_termination_endsfree(
-      wf_aligner,mwavefront,score,done_k,mwavefront->offsets[done_k]); // Record end (always true)
+  // Check diagonals reaching the end in increasing k (as in the scalar kernel)
+  for (;done_mask!=0;done_mask&=done_mask-1) {
+    const int done_k = k + __builtin_ctz(done_mask);
+    if (wavefront_termination_endsfree(
+        wf_aligner,mwavefront,score,done_k,mwavefront->offsets[done_k])) return true;
+  }
+  return false;
 }
 
 /*
@@ -770,7 +776,7 @@ FORCE_NO_INLINE bool wavefront_extend_matches_packed_endsfree_avx512(
     }
 
     // Check ends-free termination on this block. Blocks are visited in
-    // increasing k, so the lowest diagonal reaching the end wins.
+    // increasing k, so the lowest diagonal wins on ties.
     if (wavefront_termination_endsfree_avx512(
         wf_aligner,mwavefront,score,k,offsets_vector,ks,&endsfree_limits)) {
       return true; // Quit (we are done)
